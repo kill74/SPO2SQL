@@ -25,7 +25,7 @@ public sealed record SyncSettings
 
     public int CommandTimeoutSeconds { get; init; } = 300;
 
-    public int BatchSize { get; init; } = 80;
+    public int BatchSize { get; init; } = 500;
 
     public int MaxRetries { get; init; } = 3;
 
@@ -33,7 +33,7 @@ public sealed record SyncSettings
 
     public bool EnableMetrics { get; init; }
 
-    public int MaxParallelLists { get; init; } = 4;
+    public int MaxParallelLists { get; init; } = 8;
 
     public string? LegacyConfigPath { get; init; }
 

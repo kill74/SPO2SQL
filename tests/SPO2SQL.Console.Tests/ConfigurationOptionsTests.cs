@@ -16,7 +16,7 @@ public class ApplicationOptionsTests
         options.Environment.Should().Be("Production");
         options.EnableMetrics.Should().BeTrue();
         options.EnableHealthChecks.Should().BeTrue();
-        options.MaxParallelLists.Should().Be(4);
+        options.MaxParallelLists.Should().Be(8);
     }
 }
 
@@ -131,7 +131,7 @@ public class SqlOptionsTests
         var options = new SqlOptions();
 
         options.CommandTimeoutSeconds.Should().Be(300);
-        options.BatchSize.Should().Be(80);
+        options.BatchSize.Should().Be(500);
         options.EnforceEncryption.Should().BeTrue();
         options.ConnectionString.Should().BeEmpty();
     }

@@ -25,7 +25,7 @@ public record ApplicationOptions
 
     /// <summary>Number of lists that may be synchronized concurrently.</summary>
     [Range(1, 16, ErrorMessage = "MaxParallelLists must be between 1 and 16")]
-    public int MaxParallelLists { get; init; } = 4;
+    public int MaxParallelLists { get; init; } = 8;
 
     [Required]
     public string LegacyConfigPath { get; init; } = "XmlConfig/UserConfig.xml";

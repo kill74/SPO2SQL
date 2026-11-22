@@ -1,0 +1,4 @@
+# Keep assets (including files starting with an underscore) untouched when
+# Pages is configured through the legacy "main / docs" source. The GitHub
+# Actions deployment uploads this directory verbatim and does not run Jekyll.
+theme: null

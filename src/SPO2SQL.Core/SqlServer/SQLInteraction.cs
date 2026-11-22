@@ -58,6 +58,13 @@ internal sealed class SQLInteraction : IDisposable
     private HashSet<string>? IgnoredColumns { get; set; }
     public Dictionary<string, ColumnMapping>? ColumnMappings { get; private set; }
 
+    /// <summary>
+    /// Flattened, stable column/field pairs reused by every row of the bulk-copy batch.
+    /// Built once in <see cref="BuildDictionary"/> so the per-row hot loop avoids
+    /// enumerating a dictionary and dereferencing KeyValuePair values repeatedly.
+    /// </summary>
+    private (string Column, string Field)[] _batchFields = [];
+
     private static string? SanitizeSqlType(string? dataType) =>
         dataType != null && ValidSqlTypes.Contains(dataType.Trim()) ? dataType.Trim() : null;
 
@@ -233,6 +240,15 @@ internal sealed class SQLInteraction : IDisposable
             }
         }
 
+        // Snapshot the mapping once. Row conversion runs for every item in every list,
+        // so keeping a contiguous array here avoids repeated dictionary enumeration.
+        _batchFields = new (string Column, string Field)[FNDictionary.Count];
+        int index = 0;
+        foreach (var mapping in FNDictionary)
+        {
+            _batchFields[index++] = (mapping.Key, mapping.Value.InternalName);
+        }
+
         Logger.Log(1, $"[BuildDictionary] Dictionary built. Processed: {processedFields}, Skipped: {skippedFields}, Ignored: {ignoredFields}");
     }
 
@@ -271,6 +287,21 @@ internal sealed class SQLInteraction : IDisposable
         int updatedColumns = 0;
         int failedColumns = 0;
 
+        // Fetch all existing column names in one round trip instead of issuing one
+        // COUNT(*) query per column. For wide lists this removes N-1 SQL round trips.
+        var existingColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Command!.CommandText = "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @TableName";
+        Command.Parameters.Clear();
+        Command.Parameters.AddWithValue("@TableName", TableName);
+        using (SqlDataReader reader = await Command.ExecuteReaderAsync(CancellationToken).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(CancellationToken).ConfigureAwait(false))
+            {
+                existingColumns.Add(reader.GetString(0));
+            }
+        }
+
+        string safeTable = $"[{TableName.Replace("]", "]]")}]";
         foreach (var fn in FNDictionary)
         {
             string? sqlType = ResolveSqlType(fn.Value);
@@ -280,28 +311,25 @@ internal sealed class SQLInteraction : IDisposable
                 continue;
             }
 
+            string colName = fn.Key;
+            if (existingColumns.Contains(colName))
+            {
+                continue;
+            }
+
             try
             {
-                string colName = fn.Key;
-
-                Command!.CommandText = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @TableName AND COLUMN_NAME = @ColName";
+                string safeCol = $"[{colName.Replace("]", "]]")}]";
+                Command.CommandText = $"ALTER TABLE {safeTable} ADD {safeCol} {sqlType} NULL";
                 Command.Parameters.Clear();
-                Command.Parameters.AddWithValue("@TableName", TableName);
-                Command.Parameters.AddWithValue("@ColName", colName);
-                if ((int)(await Command.ExecuteScalarAsync(CancellationToken).ConfigureAwait(false))! == 0)
-                {
-                    string safeTable = $"[{TableName.Replace("]", "]]")}]";
-                    string safeCol = $"[{colName.Replace("]", "]]")}]";
-                    Command.CommandText = $"ALTER TABLE {safeTable} ADD {safeCol} {sqlType} NULL";
-                    Command.Parameters.Clear();
-                    await Command.ExecuteNonQueryAsync(CancellationToken).ConfigureAwait(false);
-                    updatedColumns++;
-                }
+                await Command.ExecuteNonQueryAsync(CancellationToken).ConfigureAwait(false);
+                existingColumns.Add(colName);
+                updatedColumns++;
             }
             catch (Exception ex)
             {
                 failedColumns++;
-                Logger.LogError($"Failed to update column '{fn.Key}'", ex);
+                Logger.LogError($"Failed to update column '{colName}'", ex);
             }
         }
 
@@ -321,16 +349,18 @@ internal sealed class SQLInteraction : IDisposable
     }
 
     /// <summary>
-    /// Materializes the SharePoint items once and writes them with a single bulk
-    /// operation instead of one command per row. All conversion work happens before
-    /// the SQL write, so the transaction stays open for the shortest possible time.
+    /// Streams the SharePoint items straight into SQL Server with one bulk operation
+    /// instead of one command per row. A forward-only reader avoids duplicating the
+    /// whole list into a <see cref="DataTable"/> before the write, keeping peak memory
+    /// and GC pressure low for large lists. All network reads are already complete, so
+    /// the write transaction stays open for the shortest possible time.
     /// </summary>
     private async Task TransferDataAsync(DateTime snapDate)
     {
-        Logger.Log(1, "[TransferData] Building bulk-copy batch for snapshot: " + snapDate);
+        Logger.Log(1, "[TransferData] Starting bulk-copy batch for snapshot: " + snapDate);
 
-        using DataTable batch = BuildInsertBatch(snapDate);
-        if (batch.Rows.Count == 0)
+        int rowCount = List.ItemCollection.Count;
+        if (rowCount == 0)
         {
             ProcessedItems = 0;
             FailedItems = 0;
@@ -342,7 +372,7 @@ internal sealed class SQLInteraction : IDisposable
 
         using Activity? writeActivity = SyncTracing.Source.StartActivity("spo2sql.sql.bulk_copy", ActivityKind.Client);
         writeActivity?.SetTag(SyncTracing.ListTag, TableName);
-        writeActivity?.SetTag(SyncTracing.RowsTag, batch.Rows.Count);
+        writeActivity?.SetTag(SyncTracing.RowsTag, rowCount);
 
         using var bulkCopy = new SqlBulkCopy(
             Connection!,
@@ -356,73 +386,79 @@ internal sealed class SQLInteraction : IDisposable
             BulkCopyTimeout = CommandTimeoutSeconds
         };
 
-        foreach (DataColumn column in batch.Columns)
+        bulkCopy.ColumnMappings.Add("Snapshot", "Snapshot");
+        foreach (var field in _batchFields)
         {
-            bulkCopy.ColumnMappings.Add(column.ColumnName, column.ColumnName);
+            bulkCopy.ColumnMappings.Add(field.Column, field.Column);
         }
 
-        await bulkCopy.WriteToServerAsync(batch, CancellationToken).ConfigureAwait(false);
+        using var reader = new ListItemDataReader(List.ItemCollection, _batchFields, snapDate);
+        await bulkCopy.WriteToServerAsync(reader, CancellationToken).ConfigureAwait(false);
 
-        ProcessedItems = batch.Rows.Count;
+        ProcessedItems = rowCount;
         FailedItems = 0;
 
         Logger.Log(1, $"[TransferData] Transfer completed. Processed: {ProcessedItems}, Failed: 0");
     }
 
-    private DataTable BuildInsertBatch(DateTime snapDate)
-    {
-        var batch = new DataTable();
-        batch.Columns.Add("Snapshot", typeof(DateTime));
-        foreach (var mapping in FNDictionary)
-        {
-            batch.Columns.Add(mapping.Key, typeof(object));
-        }
-
-        foreach (ListItem item in List.ItemCollection)
-        {
-            CancellationToken.ThrowIfCancellationRequested();
-
-            DataRow row = batch.NewRow();
-            row["Snapshot"] = snapDate;
-
-            foreach (var mapping in FNDictionary)
-            {
-                object rawValue;
-                try
-                {
-                    rawValue = item[mapping.Value.InternalName];
-                }
-                catch (Exception ex)
-                {
-                    throw new InvalidOperationException(
-                        $"Failed to read field '{mapping.Value.InternalName}' for SharePoint item.", ex);
-                }
-
-                row[mapping.Key] = ConvertFieldValue(rawValue) ?? DBNull.Value;
-            }
-
-            batch.Rows.Add(row);
-        }
-
-        return batch;
-    }
-
-    private static object ConvertFieldValue(object obj) => obj switch
+    internal static object ConvertFieldValue(object obj) => obj switch
     {
         FieldUserValue user => user.LookupId,
         FieldLookupValue lookup => lookup.LookupId,
         FieldUrlValue url => (object?)url.Url ?? DBNull.Value,
         ContentTypeId ctId => ctId.StringValue,
         DateTime dt => dt,
-        FieldUserValue[] users => users.Length > 0
-            ? string.Join(";", users.Select(u => u.LookupId))
-            : DBNull.Value,
-        FieldLookupValue[] lookups => lookups.Length > 0
-            ? string.Join(";", lookups.Select(l => l.LookupId))
-            : DBNull.Value,
+        FieldUserValue[] users => users.Length > 0 ? JoinLookupIds(users) : DBNull.Value,
+        FieldLookupValue[] lookups => lookups.Length > 0 ? JoinLookupIds(lookups) : DBNull.Value,
         null => DBNull.Value,
         _ => obj
     };
+
+    private static string JoinLookupIds(FieldUserValue[] users)
+    {
+        if (users.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        if (users.Length == 1)
+        {
+            return users[0].LookupId.ToString(CultureInfo.InvariantCulture);
+        }
+
+        var sb = new StringBuilder();
+        sb.Append(users[0].LookupId.ToString(CultureInfo.InvariantCulture));
+        for (int i = 1; i < users.Length; i++)
+        {
+            sb.Append(';');
+            sb.Append(users[i].LookupId.ToString(CultureInfo.InvariantCulture));
+        }
+
+        return sb.ToString();
+    }
+
+    private static string JoinLookupIds(FieldLookupValue[] lookups)
+    {
+        if (lookups.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        if (lookups.Length == 1)
+        {
+            return lookups[0].LookupId.ToString(CultureInfo.InvariantCulture);
+        }
+
+        var sb = new StringBuilder();
+        sb.Append(lookups[0].LookupId.ToString(CultureInfo.InvariantCulture));
+        for (int i = 1; i < lookups.Length; i++)
+        {
+            sb.Append(';');
+            sb.Append(lookups[i].LookupId.ToString(CultureInfo.InvariantCulture));
+        }
+
+        return sb.ToString();
+    }
 
     private async Task EnsureMetadataTableAsync()
     {

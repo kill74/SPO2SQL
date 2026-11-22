@@ -1,0 +1,71 @@
+name: Deploy docs
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'docs/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+# Allow one deployment at a time. Do not cancel an in-progress deployment:
+# a half-published Pages site is worse than a slightly stale one.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify required files and local links
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f docs/index.html
+          test -f docs/assets/style.css
+          test -f docs/assets/script.js
+
+          # Every local href/src in index.html must resolve to a file in docs/.
+          while IFS= read -r target; do
+            case "$target" in
+              http://*|https://*|'#'*|mailto:*) continue ;;
+              data:*) continue ;;
+            esac
+            path="docs/${target%%#*}"
+            test -f "$path" || { echo "Missing local asset: $path"; exit 1; }
+            echo "OK: $target"
+          done < <(grep -oE '(href|src)="[^"]+"' docs/index.html | cut -d'"' -f2)
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload site artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
