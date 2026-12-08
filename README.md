@@ -5,21 +5,53 @@
 [![.NET 8](https://img.shields.io/badge/.NET-8-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**SPO2SQL** is a .NET 8 console service that replicates SharePoint Online list data into SQL Server tables. It is built for unattended, scheduled execution: configuration is validated at startup, I/O is asynchronous and cancellation-aware, and failures are reflected in the process exit code.
+SPO2SQL is a .NET console service that replicates SharePoint Online list data into
+SQL Server. It is designed for unattended, scheduled execution: configuration is
+validated at startup, every remote call is asynchronous and cancellation-aware, and
+the process exit code reflects the outcome of the run.
+
+The synchronizer is built around a small set of guarantees:
+
+- **No silent data loss.** A list's checkpoint is committed in the same SQL
+  transaction that applies its data; a failed or cancelled run leaves the previous
+  checkpoint intact.
+- **Idempotent writes.** Rows are staged and upserted by source item id, so a batch
+  can be replayed without creating duplicates.
+- **Safe schema evolution.** Destination tables are extended additively; the tool
+  never drops or alters existing columns or data.
+
+---
+
+## Contents
+
+- [Capabilities](#capabilities)
+- [Architecture](#architecture)
+- [Getting started](#getting-started)
+- [Configuration](#configuration)
+- [Authentication](#authentication)
+- [Synchronization model](#synchronization-model)
+- [Observability](#observability)
+- [Testing](#testing)
+- [CI/CD](#cicd)
+- [Security](#security)
+- [Known limitations](#known-limitations)
+- [Contributing](#contributing)
+- [License](#license)
 
 ---
 
 ## Capabilities
 
-- **Full and incremental sync** — a persisted UTC watermark drives `Modified >= lastSync` queries on subsequent runs.
-- **Safe schema evolution** — destination tables are created on first run and extended additively when new source columns appear; no destructive DDL.
-- **Explicit mappings** — per-list and per-column rules for inclusion, exclusion, destination names and SQL types, sourced from a legacy XML file.
-- **Resilience** — transient SharePoint/network failures are retried with exponential backoff and jitter; a cancelled run rolls back cleanly.
-- **Transactional bulk writes** — SharePoint data is read and transformed before a SQL transaction is opened; rows are then loaded with `SqlBulkCopy` in configurable batches, so no locks are held during network calls and the number of SQL round trips is constant.
-- **Bounded parallelism** — independent lists are synchronized concurrently with `Application:MaxParallelLists` (default 4); failures in one list do not stop the others.
-- **App-only authentication** — certificate-based client credentials work under MFA and Conditional Access; username/password remains a legacy fallback.
-- **Startup health checks** — authenticated SharePoint connectivity and a real SQL connection are verified before any sync starts.
-- **Observability** — structured logging, OpenTelemetry metrics (`spo2sql.lists.synced`, `spo2sql.items.*`, `spo2sql.sync.duration`) and spans for each list sync, SharePoint read and SQL bulk copy.
+| Area | Behaviour |
+| --- | --- |
+| Synchronization | Full and incremental runs. Incremental runs query `Modified >=` a persisted UTC watermark. |
+| Consistency | Per-list checkpoint written in the same transaction as the data; full runs reconcile deletions with soft deletes. |
+| Concurrency | Lists are synchronized in parallel (`Application:MaxParallelLists`, default 8). A session-scoped SQL application lock serializes runs of the same list. |
+| Schema management | Tables are created on first run and extended additively. Technical columns (`Snapshot`, `SourceItemId`, `IsDeleted`, `DeletedUtc`, `SyncRunId`) are managed by the tool. |
+| Mapping | Per-list and per-column rules for inclusion, exclusion, destination names and SQL types, read from the legacy XML file. |
+| Resilience | Exponential backoff with jitter for transient SharePoint/network failures; cancellation rolls back cleanly. |
+| Authentication | Certificate-based app-only credentials (recommended, MFA/Conditional Access compatible); username/password remains a legacy fallback. |
+| Operations | Startup health checks for SharePoint and SQL, structured logging, OpenTelemetry metrics and spans, stable exit code. |
 
 ---
 
@@ -31,15 +63,18 @@ flowchart LR
     B --> C[SyncSettings<br/>immutable snapshot]
     C --> D[Application<br/>BackgroundService]
     D --> E[HealthChecker]
-    D --> F[RefreshSQLLists]
-    F --> G[SPOUser<br/>MSAL auth]
+    D --> F[RefreshSQLLists<br/>orchestration]
+    F --> G[SPOUser<br/>MSAL authentication]
     F --> H[SPOList<br/>paged CSOM reads]
-    F --> I[SQLInteraction<br/>DDL + transactional load]
-    H --> I
-    I --> J[(SQL Server)]
+    F --> I[SQLInteraction<br/>field mapping + schema]
+    I --> J[SqlSyncStore<br/>staging, upsert, checkpoint, lock]
+    J --> K[(SQL Server)]
 ```
 
-The console host owns configuration, dependency injection, logging and exit-status policy. `SPO2SQL.Core` owns all SharePoint, SQL, credential and mapping logic and receives a single `SyncSettings` record — it never reads global configuration itself.
+The console host owns configuration, dependency injection, logging and exit-status
+policy. `SPO2SQL.Core` owns the SharePoint, SQL, credential and mapping logic and
+receives a single immutable `SyncSettings` snapshot; it never reads global
+configuration itself.
 
 ### Repository layout
 
@@ -48,13 +83,15 @@ src/
   SPO2SQL.Console/             Host, options, startup, health checks, CLI setup
   SPO2SQL.Core/
     Configuration/             SyncSettings passed through the sync pipeline
-    Security/                  Credential provider chain (env, DPAPI, configured values)
-    SharePoint/                Auth, paged list access, retry, CAML, health checks, DQ
-    SqlServer/                 Table management and transactional data transfer
+    Security/                  Credential provider chain (environment, DPAPI, configured values)
+    SharePoint/                Authentication, paged list access, retry, CAML, health checks
+    SqlServer/                 Schema management, staging apply, checkpoint, lock
+    Telemetry/                 OpenTelemetry meter and activity source
     XmlConfig/                 Legacy list/column mapping reader
 tests/
   SPO2SQL.Core.Tests/          Core unit tests
   SPO2SQL.Console.Tests/       Options, validation and exit-code tests
+  SPO2SQL.IntegrationTests/    SQL Server integration tests (opt-in)
 docs/                          Configuration, security and modernization notes
 SPOtoSQL-Snapshots/            Historical .NET Framework source (reference only)
 ```
@@ -66,7 +103,7 @@ SPOtoSQL-Snapshots/            Historical .NET Framework source (reference only)
 | SharePoint access | `Microsoft.SharePointOnline.CSOM` |
 | Authentication | `Microsoft.Identity.Client` (MSAL) |
 | SQL access | `Microsoft.Data.SqlClient` |
-| Hosting / options / logging | `Microsoft.Extensions.*` 9.0 (targets `net8.0`) |
+| Hosting, options, logging | `Microsoft.Extensions.*` 9.0 (targets `net8.0`) |
 | Windows credential store | `System.Security.Cryptography.ProtectedData` |
 | Testing | xUnit, FluentAssertions, NSubstitute, coverlet |
 
@@ -76,10 +113,11 @@ SPOtoSQL-Snapshots/            Historical .NET Framework source (reference only)
 
 ### Prerequisites
 
-- .NET SDK 8.0 (the repository pins the 8.0 SDK band via `global.json`)
+- .NET SDK 8.0 (pinned through `global.json`)
 - Network access to the target SharePoint Online site
-- SQL Server access with `CREATE TABLE` / `ALTER` rights on the destination database
-- An app registration with SharePoint application permissions (recommended), or a legacy user account
+- SQL Server with `CREATE TABLE` / `ALTER` rights on the destination database
+- An app registration with SharePoint application permissions (recommended), or a
+  legacy user account
 
 ### Build and test
 
@@ -90,7 +128,8 @@ dotnet test SPO2SQL.sln --no-build --no-restore
 dotnet format SPO2SQL.sln --verify-no-changes --no-restore
 ```
 
-Warnings are treated as errors and nullable reference types are enforced without blanket suppressions.
+Warnings are treated as errors and nullable reference types are enforced without
+blanket suppressions. See [Testing](#testing) for the SQL Server integration suite.
 
 ### Run
 
@@ -98,7 +137,9 @@ Warnings are treated as errors and nullable reference types are enforced without
 dotnet run --project src/SPO2SQL.Console/SPO2SQL.Console.csproj
 ```
 
-`Application:DailyMode` selects the mode: `true` for incremental sync, `false` for a full current-time transfer. The process returns `0` on success and `1` on validation, health-check or synchronization failure.
+`Application:DailyMode` selects the mode: `true` for incremental sync, `false` for a
+full transfer and reconciliation. The process returns `0` on success and `1` on
+validation, health-check or synchronization failure.
 
 ---
 
@@ -113,8 +154,6 @@ Configuration is resolved in this order (later sources win):
 5. Environment variables prefixed with `SPO2SQL_`
 6. Command-line arguments
 
-Example:
-
 ```json
 {
   "Application": {
@@ -124,7 +163,7 @@ Example:
     "EnableHealthChecks": true,
     "EnableMetrics": true,
     "DailyMode": true,
-    "MaxParallelLists": 4,
+    "MaxParallelLists": 8,
     "LegacyConfigPath": "XmlConfig/UserConfig.xml"
   },
   "SharePoint": {
@@ -142,13 +181,16 @@ Example:
   "Sql": {
     "ConnectionString": "Server=sql01;Database=SPO2SQL;Encrypt=true;TrustServerCertificate=false;Integrated Security=true;",
     "CommandTimeoutSeconds": 300,
-    "BatchSize": 80,
+    "BatchSize": 500,
     "EnforceEncryption": true
   }
 }
 ```
 
-`Sql:BatchSize` controls both the SharePoint page size and the number of rows sent per SQL bulk-copy batch. `Application:EnableMetrics` publishes the `SPO2SQL` OpenTelemetry meter and activity source; without `OTEL_EXPORTER_OTLP_ENDPOINT` both are written to the console.
+`Sql:BatchSize` controls both the SharePoint page size and the number of rows sent
+per staging bulk-copy batch. `Application:EnableMetrics` publishes the `SPO2SQL`
+OpenTelemetry meter and activity source; without `OTEL_EXPORTER_OTLP_ENDPOINT` both
+are written to the console.
 
 Supply secrets outside source control. For local development:
 
@@ -165,11 +207,19 @@ export SPO2SQL_SharePoint__CertificatePath="/secure/spo2sql.pfx"
 export SPO2SQL_Sql__ConnectionString="Server=...;Encrypt=true;TrustServerCertificate=false;"
 ```
 
-On Windows, `dotnet run --project src/SPO2SQL.Console -- --setup-secrets` stores username, password and connection string in the current user's DPAPI-protected store. The legacy environment names `SPO_USERNAME`, `SPO_PASSWORD` and `SQL_CONNECTION_STRING` are also honoured by the credential provider chain.
+On Windows, `dotnet run --project src/SPO2SQL.Console -- --setup-secrets` stores the
+username, password and connection string in the current user's DPAPI-protected
+store. The legacy environment names `SPO_USERNAME`, `SPO_PASSWORD` and
+`SQL_CONNECTION_STRING` are also honoured by the credential provider chain.
 
 ### List mappings
 
-List and column mappings still come from the XML file referenced by `Application:LegacyConfigPath`. It defines which lists are processed, their site-relative paths, destination names and column rules. The file must exist at runtime; a missing file causes an explicit configuration error. Keep deployment-specific XML outside source control when it contains infrastructure details. See [`docs/Configuration/README.md`](docs/Configuration/README.md).
+List and column mappings come from the XML file referenced by
+`Application:LegacyConfigPath`: which lists are processed, their site-relative
+paths, destination names and column rules. The file must exist at runtime; a missing
+file causes an explicit configuration error. Keep deployment-specific XML outside
+source control when it contains infrastructure details. See
+[`docs/Configuration/README.md`](docs/Configuration/README.md).
 
 ---
 
@@ -177,42 +227,98 @@ List and column mappings still come from the XML file referenced by `Application
 
 | Mode | When to use | Configuration |
 | --- | --- | --- |
-| **App-only (recommended)** | Unattended jobs, MFA/Conditional Access tenants | `TenantId`, `ClientId`, `CertificatePath` (and optionally `CertificatePassword`) |
+| **App-only (recommended)** | Unattended jobs, MFA/Conditional Access tenants | `TenantId`, `ClientId`, `CertificatePath` (optional `CertificatePassword`) |
 | Username/password (ROPC) | Legacy tenants only; blocked by MFA | `Username`, `Password` |
 
-At least one complete mode must be configured — startup validation fails otherwise. The app-only scope is `{scheme}://{host}/.default` for the configured site. Tokens are cached per site and renewed before expiry; token acquisition is serialized to avoid races across concurrent requests.
+At least one complete mode must be configured; startup validation fails otherwise.
+The app-only scope is `{scheme}://{host}/.default` for the configured site. Tokens
+are cached per site, renewed before expiry, and acquired under a lock to avoid races
+across concurrent requests.
 
-SQL encryption is enforced by default: `Encrypt=true` and `TrustServerCertificate=false` are required unless `Sql:EnforceEncryption` is explicitly disabled.
+SQL encryption is enforced by default: `Encrypt=true` and
+`TrustServerCertificate=false` are required unless `Sql:EnforceEncryption` is
+explicitly disabled.
 
 ---
 
-## Synchronization behaviour
+## Synchronization model
 
-- Lists are read with explicit paging (`BatchSize` items per page), so large lists are not truncated.
-- On the first run all items are read; the UTC watermark captured before the read is persisted afterwards. Items modified during a run are therefore picked up by the next incremental run.
-- Failures in individual inserts are aggregated; the transaction is rolled back rather than leaving a partially loaded snapshot.
-- Only additive columns are created on existing tables. Existing columns, data types and rows are never altered or removed by the tool.
-- The process stops application startup if health checks report unreachable SharePoint or SQL endpoints.
+Each list is synchronized independently:
 
-### Known limitations
+1. **Read checkpoint.** The last successful watermark for the table is read from
+   `Metadata`.
+2. **Read source.** A full read enumerates every page of the list. An incremental
+   read filters on `Modified` between the watermark and the run-start timestamp,
+   captured before the read so items changed during the run are picked up next time.
+3. **Map columns.** SharePoint fields are mapped to destination columns according
+   to the XML configuration and their SQL types.
+4. **Stage.** Rows are bulk-copied into a temporary staging table inside the write
+   transaction.
+5. **Apply.** Set-based upsert by `SourceItemId`; on a complete read, rows missing
+   from the source are soft-deleted (`IsDeleted` / `DeletedUtc`).
+6. **Commit.** The checkpoint is updated in the same transaction and committed with
+   the data.
 
-- The list-specific data-quality routines in `SPO2SQL.Core/SharePoint` are implemented but are **not yet invoked** by the default orchestration.
-- Metrics are exported to the console by default; set `OTEL_EXPORTER_OTLP_ENDPOINT` to switch to an OTLP collector.
-- Integration tests against a live tenant and SQL Server are not part of the automated suite.
+Operational properties:
+
+- Lists are read with explicit paging (`BatchSize` items per page); large lists are
+  not truncated.
+- Only additive columns are created. Existing columns, types and rows are never
+  altered or removed.
+- A failed health check stops the application before any synchronization starts.
+- A cancelled run rolls back the active transaction and does not advance the
+  checkpoint.
+
+---
+
+## Observability
+
+- Structured logging through `Microsoft.Extensions.Logging`, with a bridge for the
+  legacy static logger used by the core library.
+- OpenTelemetry meter `SPO2SQL` with per-list counters and duration histograms
+  (`spo2sql.lists.synced`, `spo2sql.items.*`, `spo2sql.sync.duration`).
+- Spans for each list synchronization, SharePoint read, transformation and SQL bulk
+  copy (`SPO2SQL` activity source).
+- Exporters: console by default; OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+
+---
+
+## Testing
+
+| Suite | Command | Scope |
+| --- | --- | --- |
+| Unit | `dotnet test SPO2SQL.sln` | Mapping, CAML, retry, options, logging, reader conversion |
+| SQL integration | `SPO2SQL_TEST_SQL_CONNECTION=... dotnet test tests/SPO2SQL.IntegrationTests` | Staging upsert, checkpoint atomicity, rollback, soft delete, locking, additive migration |
+
+The integration suite needs a SQL Server instance (a container is enough):
+
+```bash
+docker run -d --name spo2sql-sql -e ACCEPT_EULA=Y \
+  -e MSSQL_SA_PASSWORD='YourStrong!Passw0rd' -p 1433:1433 \
+  mcr.microsoft.com/mssql/server:2022-latest
+
+export SPO2SQL_TEST_SQL_CONNECTION="Server=localhost,1433;Database=master;User Id=sa;Password=YourStrong!Passw0rd;TrustServerCertificate=true"
+dotnet test tests/SPO2SQL.IntegrationTests
+```
+
+Without that variable the integration tests return early, keeping the default loop
+hermetic. Each run creates and drops a throwaway database.
 
 ---
 
 ## CI/CD
 
-GitHub Actions runs on pushes to `main`/`master`/`develop` and on pull requests, on both Ubuntu and Windows:
+GitHub Actions runs on pushes to `main`/`master`/`develop` and on pull requests:
 
-1. Restore (with NuGet audit enabled)
+1. Restore (NuGet audit enabled)
 2. Build with warnings as errors
 3. Formatting verification
 4. Unit tests with coverage upload
 5. NuGet vulnerability audit
 
-CodeQL analysis is configured separately. GitLab CI mirrors the build, test, format and audit stages.
+A separate integration job starts SQL Server in Docker and runs the integration
+suite. CodeQL analysis is configured independently. GitLab CI mirrors the build,
+test, format and audit stages.
 
 ---
 
@@ -222,18 +328,36 @@ CodeQL analysis is configured separately. GitLab CI mirrors the build, test, for
 - Prefer app-only authentication and least-privilege SQL identities.
 - Keep `EnforceEncryption` enabled outside isolated development environments.
 - `SharePoint:SiteUrl` must use HTTPS; startup validation rejects plain HTTP.
-- The Windows credential store file is ACL-restricted to the current user in addition to being DPAPI-encrypted.
+- The Windows credential store file is ACL-restricted to the current user in
+  addition to being DPAPI-encrypted.
 - Legacy username/password authentication emits an explicit startup warning.
-- Environment-backed secrets survive credential rotation without redeploying binaries.
-- Stack traces are logged through the structured logger, not written ad-hoc to stdout.
+- Environment-backed secrets survive credential rotation without redeploying
+  binaries.
+- Stack traces are logged through the structured logger, not written ad-hoc to
+  stdout.
 
 See [`docs/SECURITY.md`](docs/SECURITY.md) for the full guidance.
 
 ---
 
-## Development
+## Known limitations
 
-Work on feature branches; `master` receives changes through reviewed pull requests. Keep the local validation loop green before opening a PR:
+- Incremental runs detect modifications and insertions only. Deletions are
+  reconciled by a full sync (`Application:DailyMode=false`), which soft-deletes
+  missing items.
+- `SourceItemId` has a non-unique index; a unique index requires an explicit
+  deduplication migration on tables that already contain snapshot history.
+- No retention policy exists yet for soft-deleted or historical rows.
+- The list-specific data-quality routines in `SPO2SQL.Core/SharePoint` are
+  implemented but not invoked by the default orchestration.
+- Live SharePoint integration tests are not part of the automated suite.
+
+---
+
+## Contributing
+
+Work on feature branches; `master` receives changes through reviewed pull requests.
+Keep the local validation loop green before opening a PR:
 
 ```bash
 dotnet build SPO2SQL.sln -warnaserror
