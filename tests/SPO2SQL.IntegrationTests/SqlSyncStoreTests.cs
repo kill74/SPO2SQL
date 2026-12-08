@@ -1,0 +1,374 @@
+using FluentAssertions;
+using Microsoft.Data.SqlClient;
+using SPO2SQL.SqlServer;
+using Xunit;
+
+namespace SPO2SQL.IntegrationTests;
+
+[Collection(SqlServerCollectionDefinition.Name)]
+public sealed class SqlSyncStoreTests
+{
+    private static readonly DateTime T1 = new(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc);
+    private static readonly DateTime T2 = new(2026, 12, 2, 10, 0, 0, DateTimeKind.Utc);
+    private static readonly DateTime T3 = new(2026, 12, 3, 10, 0, 0, DateTimeKind.Utc);
+
+    private static readonly SqlColumn[] Columns =
+    [
+        new("Title", "[nvarchar](100)"),
+        new("Amount", "[decimal](18,2)")
+    ];
+
+    private static readonly (string Column, string Field)[] Fields =
+    [
+        ("Title", "Title"),
+        ("Amount", "Amount")
+    ];
+
+    private readonly SqlServerFixture _fixture;
+
+    public SqlSyncStoreTests(SqlServerFixture fixture)
+    {
+        _fixture = fixture;
+    }
+
+    private sealed class TestItem : ISyncItem
+    {
+        private readonly Dictionary<string, object?> _values;
+
+        public TestItem(int id, Dictionary<string, object?> values)
+        {
+            Id = id;
+            _values = values;
+        }
+
+        public int Id { get; }
+
+        public object this[string fieldName] => _values.TryGetValue(fieldName, out object? value) ? value! : DBNull.Value;
+    }
+
+    private static TestItem Item(int id, string title, decimal amount) =>
+        new(id, new Dictionary<string, object?>
+        {
+            ["Title"] = title,
+            ["Amount"] = amount
+        });
+
+    private static ApplyRequest Request(DateTime snapshot, DateTime checkpoint, params ISyncItem[] items) => new()
+    {
+        Snapshot = snapshot,
+        Checkpoint = checkpoint,
+        RunId = Guid.NewGuid(),
+        Columns = Columns,
+        Fields = Fields,
+        Items = items,
+        BatchSize = 100
+    };
+
+    private static Task<ApplyResult> ApplyAsync(SqlSyncStore store, ApplyRequest request) =>
+        store.ApplyAsync(request, CancellationToken.None);
+
+    private static async Task<SqlSyncStore> CreateStoreAsync(SqlConnection connection, string table)
+    {
+        var store = new SqlSyncStore(connection, table, commandTimeoutSeconds: 60);
+        await store.AcquireSyncLockAsync(CancellationToken.None);
+        await store.EnsureMetadataTableAsync(CancellationToken.None);
+        return store;
+    }
+
+    private static async Task<SqlSyncStore> CreateTableAsync(SqlConnection connection, string table)
+    {
+        SqlSyncStore store = await CreateStoreAsync(connection, table);
+        await store.CreateTableAsync(Columns, CancellationToken.None);
+        return store;
+    }
+
+    private static async Task<DateTime?> GetCheckpointAsync(SqlConnection connection, string table)
+    {
+        await using SqlCommand command = connection.CreateCommand();
+        command.CommandText = "SELECT LastRefreshDate FROM Metadata WHERE TableName = @table";
+        command.Parameters.AddWithValue("@table", table);
+        object? result = await command.ExecuteScalarAsync();
+        return result is DateTime value ? DateTime.SpecifyKind(value, DateTimeKind.Utc) : null;
+    }
+
+    private sealed record Row(int SourceItemId, bool IsDeleted, string? Title, decimal? Amount, DateTime? DeletedUtc);
+
+    private static async Task<List<Row>> GetRowsAsync(SqlConnection connection, string table)
+    {
+        var rows = new List<Row>();
+        await using SqlCommand command = connection.CreateCommand();
+        command.CommandText = $@"
+SELECT [{SyncColumns.SourceItemId}], [{SyncColumns.IsDeleted}], [Title], [Amount], [{SyncColumns.DeletedUtc}]
+FROM [{table}]
+ORDER BY [{SyncColumns.SourceItemId}], [{SyncColumns.Snapshot}]";
+        await using SqlDataReader reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            rows.Add(new Row(
+                reader.GetInt32(0),
+                !reader.IsDBNull(1) && reader.GetBoolean(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetDecimal(3),
+                reader.IsDBNull(4) ? null : reader.GetDateTime(4)));
+        }
+
+        return rows;
+    }
+
+    [Fact]
+    public async Task CreateTable_AddsTechnicalColumnsAndSourceIndex()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Create";
+
+        await CreateTableAsync(connection, table);
+
+        var columns = new List<string>();
+        await using (SqlCommand command = connection.CreateCommand())
+        {
+            command.CommandText = "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(@table)";
+            command.Parameters.AddWithValue("@table", $"[{table}]");
+            await using SqlDataReader reader = await command.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                columns.Add(reader.GetString(0));
+            }
+        }
+
+        columns.Should().Contain(["Snapshot", "SourceItemId", "IsDeleted", "DeletedUtc", "SyncRunId", "Title", "Amount"]);
+
+        await using SqlCommand indexCommand = connection.CreateCommand();
+        indexCommand.CommandText = @"
+SELECT COUNT(*) FROM sys.indexes
+WHERE object_id = OBJECT_ID(@table) AND name = @index";
+        indexCommand.Parameters.AddWithValue("@table", $"[{table}]");
+        indexCommand.Parameters.AddWithValue("@index", $"IX_{table}_SourceItemId");
+        object? indexCount = await indexCommand.ExecuteScalarAsync();
+        Convert.ToInt32(indexCount, System.Globalization.CultureInfo.InvariantCulture).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task FullSync_InsertsItemsAndAdvancesCheckpoint()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Full";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        await ApplyAsync(store, Request(T1, T1, Item(1, "one", 10m), Item(2, "two", 20m)) with { FullSync = true });
+
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().HaveCount(2);
+        rows.Should().AllSatisfy(row => row.IsDeleted.Should().BeFalse());
+        (await GetCheckpointAsync(connection, table)).Should().Be(T1);
+    }
+
+    [Fact]
+    public async Task IncrementalRuns_KeepEarlierUpdates_AndNeverDuplicate()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Incremental";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        await ApplyAsync(store, Request(T1, T1, Item(1, "one", 10m), Item(2, "two", 20m)) with { FullSync = true });
+        await ApplyAsync(store, Request(T2, T2, Item(1, "one-updated", 11m)));
+        await ApplyAsync(store, Request(T3, T3, Item(2, "two-updated", 21m)));
+
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().HaveCount(2);
+        rows[0].Title.Should().Be("one-updated");
+        rows[1].Title.Should().Be("two-updated");
+        (await GetCheckpointAsync(connection, table)).Should().Be(T3);
+    }
+
+    [Fact]
+    public async Task FullSync_SoftDeletesItemsMissingFromSource()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Deletes";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        await ApplyAsync(store, Request(T1, T1, Item(1, "one", 10m), Item(2, "two", 20m)) with { FullSync = true });
+        await ApplyAsync(store, Request(T2, T2, Item(2, "two", 20m)) with { FullSync = true });
+
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().HaveCount(2);
+        rows.Single(row => row.SourceItemId == 1).IsDeleted.Should().BeTrue();
+        rows.Single(row => row.SourceItemId == 1).DeletedUtc.Should().Be(T2);
+        rows.Single(row => row.SourceItemId == 2).IsDeleted.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task IncrementalRun_DoesNotSoftDeleteMissingItems()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_NoDeletes";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        await ApplyAsync(store, Request(T1, T1, Item(1, "one", 10m), Item(2, "two", 20m)) with { FullSync = true });
+        await ApplyAsync(store, Request(T2, T2, Item(2, "two-updated", 22m)));
+
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().HaveCount(2);
+        rows.Should().AllSatisfy(row => row.IsDeleted.Should().BeFalse());
+    }
+
+    [Fact]
+    public async Task ReapplyingSameBatch_IsIdempotent()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Idempotent";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        ApplyRequest request = Request(T1, T1, Item(1, "one", 10m), Item(2, "two", 20m)) with { FullSync = true };
+        await ApplyAsync(store, request);
+        await ApplyAsync(store, request);
+
+        (await GetRowsAsync(connection, table)).Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task FailedApply_RollsBackRowsAndCheckpoint()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Rollback";
+
+        var narrowColumns = new[]
+        {
+            new SqlColumn("Title", "[nvarchar](10)"),
+            new SqlColumn("Amount", "[decimal](18,2)")
+        };
+        var store = new SqlSyncStore(connection, table, commandTimeoutSeconds: 60);
+        await store.AcquireSyncLockAsync(CancellationToken.None);
+        await store.EnsureMetadataTableAsync(CancellationToken.None);
+        await store.CreateTableAsync(narrowColumns, CancellationToken.None);
+
+        await ApplyAsync(store, Request(T1, T1, Item(1, "short", 1m)) with
+        {
+            Columns = narrowColumns,
+            Fields = [("Title", "Title")],
+            FullSync = true
+        });
+
+        var failingRequest = Request(T2, T2, Item(2, new string('x', 50), 2m)) with
+        {
+            Columns = narrowColumns,
+            Fields = [("Title", "Title")]
+        };
+
+        Func<Task> act = () => ApplyAsync(store, failingRequest);
+        await act.Should().ThrowAsync<Exception>();
+
+        (await GetCheckpointAsync(connection, table)).Should().Be(T1);
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().ContainSingle();
+        rows[0].SourceItemId.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task SyncLock_BlocksAConcurrentStore_AndIsReleasedOnDispose()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        const string table = "T_Lock";
+
+        await using (var firstConnection = new SqlConnection(_fixture.ConnectionString))
+        {
+            await firstConnection.OpenAsync();
+            SqlSyncStore first = await CreateStoreAsync(firstConnection, table);
+
+            await using (var secondConnection = new SqlConnection(_fixture.ConnectionString))
+            {
+                await secondConnection.OpenAsync();
+                var second = new SqlSyncStore(secondConnection, table, commandTimeoutSeconds: 60);
+                Func<Task> act = () => second.AcquireSyncLockAsync(CancellationToken.None);
+                await act.Should().ThrowAsync<InvalidOperationException>();
+            }
+
+            first.Should().NotBeNull();
+        }
+
+        await using var thirdConnection = new SqlConnection(_fixture.ConnectionString);
+        await thirdConnection.OpenAsync();
+        var third = new SqlSyncStore(thirdConnection, table, commandTimeoutSeconds: 60);
+        await third.AcquireSyncLockAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task AddMissingColumns_IsAdditive_AndBackfillsSourceItemIdFromLegacyId()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Legacy";
+
+        await using (SqlCommand create = connection.CreateCommand())
+        {
+            create.CommandText = $@"
+CREATE TABLE [{table}] ([Snapshot] datetime2 NULL, [ID] int NULL, [Title] nvarchar(100) NULL);
+INSERT INTO [{table}] ([Snapshot], [ID], [Title]) VALUES (@snapshot, 7, N'legacy');";
+            create.Parameters.AddWithValue("@snapshot", T1);
+            await create.ExecuteNonQueryAsync();
+        }
+
+        var store = new SqlSyncStore(connection, table, commandTimeoutSeconds: 60);
+        await store.AcquireSyncLockAsync(CancellationToken.None);
+        await store.EnsureMetadataTableAsync(CancellationToken.None);
+        await store.AddMissingColumnsAsync(
+            [new SqlColumn("Title", "[nvarchar](100)"), new SqlColumn("Amount", "[decimal](18,2)")],
+            CancellationToken.None);
+
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().ContainSingle();
+        rows[0].SourceItemId.Should().Be(7);
+        rows[0].Title.Should().Be("legacy");
+    }
+}

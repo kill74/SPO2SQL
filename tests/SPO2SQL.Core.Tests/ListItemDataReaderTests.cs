@@ -8,18 +8,26 @@ public class ListItemDataReaderTests
 {
     private static readonly DateTime Snapshot = new(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
 
+    private sealed class FakeSyncItem(int id, Dictionary<string, object> values) : ISyncItem
+    {
+        public int Id { get; } = id;
+
+        public object this[string fieldName] => values[fieldName];
+    }
+
     [Fact]
-    public void FieldCount_IncludesSnapshotAndMappedFields()
+    public void FieldCount_IncludesSnapshotSourceIdAndMappedFields()
     {
         using var reader = new ListItemDataReader(
             [],
             [("Title", "Title"), ("Owner", "OwnerId")],
             Snapshot);
 
-        reader.FieldCount.Should().Be(3);
+        reader.FieldCount.Should().Be(4);
         reader.GetName(0).Should().Be("Snapshot");
-        reader.GetName(1).Should().Be("Title");
-        reader.GetName(2).Should().Be("Owner");
+        reader.GetName(1).Should().Be("SourceItemId");
+        reader.GetName(2).Should().Be("Title");
+        reader.GetName(3).Should().Be("Owner");
     }
 
     [Fact]
@@ -28,9 +36,31 @@ public class ListItemDataReaderTests
         using var reader = new ListItemDataReader([], [("Title", "Title")], Snapshot);
 
         reader.GetOrdinal("snapshot").Should().Be(0);
-        reader.GetOrdinal("title").Should().Be(1);
+        reader.GetOrdinal("sourceitemid").Should().Be(1);
+        reader.GetOrdinal("title").Should().Be(2);
         var act = () => reader.GetOrdinal("Missing");
         act.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public void Read_EmitsSnapshotSourceIdAndConvertedValues()
+    {
+        var item = new FakeSyncItem(42, new Dictionary<string, object>
+        {
+            ["Title"] = "Hello",
+            ["OwnerId"] = "owner"
+        });
+        using var reader = new ListItemDataReader(
+            [item],
+            [("Title", "Title"), ("Owner", "OwnerId")],
+            Snapshot);
+
+        reader.Read().Should().BeTrue();
+        reader.GetValue(0).Should().Be(Snapshot);
+        reader.GetValue(1).Should().Be(42);
+        reader.GetValue(2).Should().Be("Hello");
+        reader.GetValue(3).Should().Be("owner");
+        reader.Read().Should().BeFalse();
     }
 
     [Fact]
@@ -61,7 +91,7 @@ public class ListItemDataReaderTests
 
         int count = reader.GetValues(buffer);
 
-        count.Should().Be(2);
+        count.Should().Be(3);
         buffer[0].Should().Be(DBNull.Value);
     }
 
