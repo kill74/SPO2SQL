@@ -1,4 +1,3 @@
-using System.Data;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -13,8 +12,6 @@ namespace SPO2SQL.SqlServer;
 
 internal sealed class SQLInteraction : IDisposable
 {
-    private static readonly DateTime FutureSnapshot = new(2100, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-
     private static readonly HashSet<string> ValidSqlTypes = new(StringComparer.OrdinalIgnoreCase)
     {
         "[bit]", "[sql_variant]", "[nvarchar](MAX)", "[varbinary](MAX)",
@@ -26,13 +23,36 @@ internal sealed class SQLInteraction : IDisposable
         "[binary]", "[varbinary]", "[xml]"
     };
 
-    private bool _transactionCommitted;
+    /// <summary>
+    /// Types whose SQL Server default length/precision would silently truncate or
+    /// round data. They are only accepted with an explicit size from the XML.
+    /// </summary>
+    private static readonly HashSet<string> TypesRequiringParameters = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "[nvarchar]", "[varchar]", "[nchar]", "[char]",
+        "[decimal]", "[numeric]", "[binary]", "[varbinary]"
+    };
+
+    private static readonly string[] TechnicalColumns =
+    [
+        SyncColumns.Snapshot,
+        SyncColumns.SourceItemId,
+        SyncColumns.IsDeleted,
+        SyncColumns.DeletedUtc,
+        SyncColumns.SyncRunId
+    ];
+
+    private SqlSyncStore? _store;
+    private (string Column, string Field)[] _batchFields = [];
+    private SqlColumn[] _columns = [];
+    private bool _readIsComplete;
 
     public SqlConnection? Connection { get; private set; }
-    public SqlCommand? Command { get; private set; }
-    public SqlTransaction? Transaction { get; private set; }
+
     public SPOList List { get; set; } = null!;
-    public string TableName { get; private set; } = string.Empty;
+
+    public string TableName => _store?.TableName ?? string.Empty;
+
     public Dictionary<string, Field> FNDictionary { get; private set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
@@ -55,60 +75,77 @@ internal sealed class SQLInteraction : IDisposable
     /// <summary>Items that failed to be written during the last transfer.</summary>
     public int FailedItems { get; private set; }
 
-    private HashSet<string>? IgnoredColumns { get; set; }
     public Dictionary<string, ColumnMapping>? ColumnMappings { get; private set; }
 
-    /// <summary>
-    /// Flattened, stable column/field pairs reused by every row of the bulk-copy batch.
-    /// Built once in <see cref="BuildDictionary"/> so the per-row hot loop avoids
-    /// enumerating a dictionary and dereferencing KeyValuePair values repeatedly.
-    /// </summary>
-    private (string Column, string Field)[] _batchFields = [];
+    private static string? SanitizeSqlType(string? dataType)
+    {
+        if (dataType == null)
+        {
+            return null;
+        }
 
-    private static string? SanitizeSqlType(string? dataType) =>
-        dataType != null && ValidSqlTypes.Contains(dataType.Trim()) ? dataType.Trim() : null;
+        string trimmed = dataType.Trim();
+        if (!ValidSqlTypes.Contains(trimmed))
+        {
+            return null;
+        }
+
+        if (TypesRequiringParameters.Contains(trimmed))
+        {
+            Logger.LogWarning(
+                $"Configured SQL type '{trimmed}' has no length/precision; using the inferred type instead.");
+            return null;
+        }
+
+        return trimmed;
+    }
 
     public void Dispose()
     {
-        if (!_transactionCommitted)
-        {
-            SafeRollback();
-        }
-
-        Transaction?.Dispose();
-        Command?.Dispose();
+        // Disposing the connection releases the session-scoped synchronization lock.
         Connection?.Dispose();
+        Connection = null;
+        _store = null;
     }
 
     public async Task BuildAsync()
     {
         ArgumentNullException.ThrowIfNull(List);
 
+        // A retry re-enters BuildAsync; never leak the previous connection (and the
+        // synchronization lock it holds) when that happens.
+        Connection?.Dispose();
+        Connection = null;
+        _store = null;
+
         Logger.Log(1, "[Build] Starting SQL build process for list: " + List.Name);
 
-        IgnoredColumns = ConfigurationReader.GetIgnoredColumns();
-        TableName = ToPascalCase(List.Name, false);
-
-        Connection = new SqlConnection(ConfigurationReader.GetSqlConnectionString());
+        var connection = new SqlConnection(ConfigurationReader.GetSqlConnectionString());
         Logger.Log(1, "[Build] Establishing SQL connection...");
-        await Connection.OpenAsync(CancellationToken).ConfigureAwait(false);
+        await connection.OpenAsync(CancellationToken).ConfigureAwait(false);
+        Connection = connection;
 
-        InitializeCommand();
-        await EnsureMetadataTableAsync().ConfigureAwait(false);
+        var store = new SqlSyncStore(connection, ToPascalCase(List.Name, false), CommandTimeoutSeconds);
+        _store = store;
+
+        await store.AcquireSyncLockAsync(CancellationToken).ConfigureAwait(false);
+        await store.EnsureMetadataTableAsync(CancellationToken).ConfigureAwait(false);
 
         CurrentTime = DateTime.UtcNow;
 
-        bool tableExists = await TableExistsAsync(TableName).ConfigureAwait(false);
+        bool tableExists = await store.TableExistsAsync(CancellationToken).ConfigureAwait(false);
 
         if (DailyMode && tableExists)
         {
-            DateTime? lastSync = await GetLastSyncDateAsync().ConfigureAwait(false);
+            DateTime? lastSync = await store.GetLastSyncDateAsync(CancellationToken).ConfigureAwait(false);
             if (lastSync.HasValue)
             {
                 Logger.Log(1, "[Build] Applying incremental filter: Modified >= " + lastSync.Value.ToString("O", CultureInfo.InvariantCulture));
                 List.CAMLQuery = CamlQueryBuilder.BuildDateRangeQuery("Modified", lastSync.Value, CurrentTime);
             }
         }
+
+        _readIsComplete = string.IsNullOrEmpty(List.CAMLQuery);
 
         Logger.Log(1, "[Build] Initializing SharePoint list structure...");
         using (Activity? readActivity = SyncTracing.Source.StartActivity("spo2sql.sharepoint.read", ActivityKind.Client))
@@ -123,62 +160,54 @@ internal sealed class SQLInteraction : IDisposable
         if (!tableExists)
         {
             Logger.Log(1, "[Build] Creating new table: " + TableName);
-            await CreateTableAsync().ConfigureAwait(false);
+            await store.CreateTableAsync(_columns, CancellationToken).ConfigureAwait(false);
         }
         else
         {
             Logger.Log(1, "[Build] Updating existing table: " + TableName);
-            await UpdateTableDesignAsync().ConfigureAwait(false);
+            await store.AddMissingColumnsAsync(_columns, CancellationToken).ConfigureAwait(false);
         }
     }
 
-    public async Task DailyUpdateAsync()
+    public Task DailyUpdateAsync() => ApplyAsync(fullSync: false);
+
+    public Task CurrentTimeUpdateAsync() => ApplyAsync(fullSync: true);
+
+    private async Task ApplyAsync(bool fullSync)
     {
+        SqlSyncStore store = _store
+            ?? throw new InvalidOperationException("BuildAsync must be called before applying data.");
+
         try
         {
-            Logger.Log(2, "[DailyUpdate] Starting daily update for table " + TableName);
+            var items = new ISyncItem[List.ItemCollection.Count];
+            for (int i = 0; i < items.Length; i++)
+            {
+                items[i] = new ListItemSyncItem(List.ItemCollection[i]);
+            }
 
-            BeginTransaction();
+            var request = new ApplyRequest
+            {
+                Snapshot = CurrentTime,
+                Checkpoint = CurrentTime,
+                RunId = Guid.NewGuid(),
+                Columns = _columns,
+                Fields = _batchFields,
+                Items = items,
+                BatchSize = BatchSize,
+                FullSync = fullSync || _readIsComplete
+            };
 
-            Command!.CommandText = $"DELETE FROM [{TableName.Replace("]", "]]")}] WHERE Snapshot = @FutureDate";
-            Command.Parameters.Clear();
-            Command.Parameters.AddWithValue("@FutureDate", FutureSnapshot);
-            await Command.ExecuteNonQueryAsync(CancellationToken).ConfigureAwait(false);
+            ApplyResult result = await store.ApplyAsync(request, CancellationToken).ConfigureAwait(false);
 
-            await TransferDataAsync(FutureSnapshot).ConfigureAwait(false);
-            await UpdateMetadataAsync().ConfigureAwait(false);
+            ProcessedItems = result.Updated + result.Inserted;
+            FailedItems = 0;
 
-            await Transaction!.CommitAsync(CancellationToken).ConfigureAwait(false);
-            _transactionCommitted = true;
-            Logger.Log(2, "[DailyUpdate] Transaction committed successfully");
+            Logger.Log(1, $"[Apply] Processed: {ProcessedItems}, Soft-deleted: {result.SoftDeleted}");
         }
         catch (Exception ex)
         {
-            Logger.LogError("[DailyUpdate] Critical failure during daily update", ex);
-            SafeRollback();
-            throw;
-        }
-    }
-
-    public async Task CurrentTimeUpdateAsync()
-    {
-        try
-        {
-            Logger.Log(2, "[CurrentTimeUpdate] Starting current-time update for " + TableName);
-
-            BeginTransaction();
-
-            await TransferDataAsync(CurrentTime).ConfigureAwait(false);
-            await UpdateMetadataAsync().ConfigureAwait(false);
-
-            await Transaction!.CommitAsync(CancellationToken).ConfigureAwait(false);
-            _transactionCommitted = true;
-            Logger.Log(2, "[CurrentTimeUpdate] Transaction committed successfully");
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError("[CurrentTimeUpdate] Critical failure during current-time update", ex);
-            SafeRollback();
+            Logger.LogError("[Apply] Critical failure during apply", ex);
             throw;
         }
     }
@@ -191,7 +220,7 @@ internal sealed class SQLInteraction : IDisposable
         int ignoredFields = 0;
 
         ColumnMappings = ConfigurationReader.GetSelectedColumns(List.Name);
-        IgnoredColumns = ConfigurationReader.GetIgnoredColumns();
+        HashSet<string>? ignoredColumns = ConfigurationReader.GetIgnoredColumns();
 
         foreach (Field field in List.Fields)
         {
@@ -223,7 +252,7 @@ internal sealed class SQLInteraction : IDisposable
                         skippedFields++;
                     }
                 }
-                else if (IgnoredColumns != null && IgnoredColumns.Contains(columnName))
+                else if (ignoredColumns != null && ignoredColumns.Contains(columnName))
                 {
                     ignoredFields++;
                 }
@@ -240,100 +269,42 @@ internal sealed class SQLInteraction : IDisposable
             }
         }
 
-        // Snapshot the mapping once. Row conversion runs for every item in every list,
-        // so keeping a contiguous array here avoids repeated dictionary enumeration.
-        _batchFields = new (string Column, string Field)[FNDictionary.Count];
-        int index = 0;
-        foreach (var mapping in FNDictionary)
-        {
-            _batchFields[index++] = (mapping.Key, mapping.Value.InternalName);
-        }
+        BuildColumns();
 
         Logger.Log(1, $"[BuildDictionary] Dictionary built. Processed: {processedFields}, Skipped: {skippedFields}, Ignored: {ignoredFields}");
     }
 
-    private async Task<bool> TableExistsAsync(string tableName)
+    /// <summary>
+    /// Resolves the supported destination columns once and snapshots them into a
+    /// contiguous array reused by every row of the bulk-copy batch.
+    /// </summary>
+    private void BuildColumns()
     {
-        Command!.CommandText = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = @TableName";
-        Command.Parameters.Clear();
-        Command.Parameters.AddWithValue("@TableName", tableName);
-        bool exists = (int)(await Command.ExecuteScalarAsync(CancellationToken).ConfigureAwait(false))! != 0;
-        Logger.Log(1, $"[TableExists] Table '{tableName}' exists: {exists}");
-        return exists;
-    }
+        var columns = new List<SqlColumn>(FNDictionary.Count);
+        var fields = new List<(string Column, string Field)>(FNDictionary.Count);
 
-    private async Task CreateTableAsync()
-    {
-        var columns = new List<string> { "[Snapshot] datetime2 NULL" };
-
-        foreach (var fn in FNDictionary)
+        foreach (var mapping in FNDictionary)
         {
-            string? sqlType = ResolveSqlType(fn.Value);
-            if (sqlType != null)
+            if (TechnicalColumns.Contains(mapping.Key, StringComparer.OrdinalIgnoreCase))
             {
-                columns.Add($"[{fn.Key.Replace("]", "]]")}] {sqlType} NULL");
+                throw new InvalidOperationException(
+                    $"Destination column '{mapping.Key}' collides with a column managed by the synchronizer.");
             }
-        }
 
-        Command!.CommandText =
-            $"CREATE TABLE [{TableName.Replace("]", "]]")}] ({string.Join(", ", columns)})";
-
-        await Command.ExecuteNonQueryAsync(CancellationToken).ConfigureAwait(false);
-        Logger.Log(1, "[CreateTable] Successfully created table: " + TableName);
-    }
-
-    private async Task UpdateTableDesignAsync()
-    {
-        int updatedColumns = 0;
-        int failedColumns = 0;
-
-        // Fetch all existing column names in one round trip instead of issuing one
-        // COUNT(*) query per column. For wide lists this removes N-1 SQL round trips.
-        var existingColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        Command!.CommandText = "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @TableName";
-        Command.Parameters.Clear();
-        Command.Parameters.AddWithValue("@TableName", TableName);
-        using (SqlDataReader reader = await Command.ExecuteReaderAsync(CancellationToken).ConfigureAwait(false))
-        {
-            while (await reader.ReadAsync(CancellationToken).ConfigureAwait(false))
-            {
-                existingColumns.Add(reader.GetString(0));
-            }
-        }
-
-        string safeTable = $"[{TableName.Replace("]", "]]")}]";
-        foreach (var fn in FNDictionary)
-        {
-            string? sqlType = ResolveSqlType(fn.Value);
+            string? sqlType = ResolveSqlType(mapping.Value);
             if (sqlType == null)
             {
-                failedColumns++;
+                Logger.LogWarning(
+                    $"Skipping column '{mapping.Key}': no SQL type could be resolved for field type '{mapping.Value.TypeAsString}'.");
                 continue;
             }
 
-            string colName = fn.Key;
-            if (existingColumns.Contains(colName))
-            {
-                continue;
-            }
-
-            try
-            {
-                string safeCol = $"[{colName.Replace("]", "]]")}]";
-                Command.CommandText = $"ALTER TABLE {safeTable} ADD {safeCol} {sqlType} NULL";
-                Command.Parameters.Clear();
-                await Command.ExecuteNonQueryAsync(CancellationToken).ConfigureAwait(false);
-                existingColumns.Add(colName);
-                updatedColumns++;
-            }
-            catch (Exception ex)
-            {
-                failedColumns++;
-                Logger.LogError($"Failed to update column '{colName}'", ex);
-            }
+            columns.Add(new SqlColumn(mapping.Key, sqlType));
+            fields.Add((mapping.Key, mapping.Value.InternalName));
         }
 
-        Logger.Log(1, $"[UpdateTableDesign] Design update completed. Updated: {updatedColumns}, Failed: {failedColumns}");
+        _columns = columns.ToArray();
+        _batchFields = fields.ToArray();
     }
 
     private string? ResolveSqlType(Field field)
@@ -346,59 +317,6 @@ internal sealed class SQLInteraction : IDisposable
         }
 
         return SQLFieldType(field);
-    }
-
-    /// <summary>
-    /// Streams the SharePoint items straight into SQL Server with one bulk operation
-    /// instead of one command per row. A forward-only reader avoids duplicating the
-    /// whole list into a <see cref="DataTable"/> before the write, keeping peak memory
-    /// and GC pressure low for large lists. All network reads are already complete, so
-    /// the write transaction stays open for the shortest possible time.
-    /// </summary>
-    private async Task TransferDataAsync(DateTime snapDate)
-    {
-        Logger.Log(1, "[TransferData] Starting bulk-copy batch for snapshot: " + snapDate);
-
-        int rowCount = List.ItemCollection.Count;
-        if (rowCount == 0)
-        {
-            ProcessedItems = 0;
-            FailedItems = 0;
-            Logger.Log(1, "[TransferData] No items to transfer.");
-            return;
-        }
-
-        string safeTable = $"[{TableName.Replace("]", "]]")}]";
-
-        using Activity? writeActivity = SyncTracing.Source.StartActivity("spo2sql.sql.bulk_copy", ActivityKind.Client);
-        writeActivity?.SetTag(SyncTracing.ListTag, TableName);
-        writeActivity?.SetTag(SyncTracing.RowsTag, rowCount);
-
-        using var bulkCopy = new SqlBulkCopy(
-            Connection!,
-            SqlBulkCopyOptions.TableLock |
-            SqlBulkCopyOptions.CheckConstraints |
-            SqlBulkCopyOptions.FireTriggers,
-            Transaction)
-        {
-            DestinationTableName = safeTable,
-            BatchSize = BatchSize,
-            BulkCopyTimeout = CommandTimeoutSeconds
-        };
-
-        bulkCopy.ColumnMappings.Add("Snapshot", "Snapshot");
-        foreach (var field in _batchFields)
-        {
-            bulkCopy.ColumnMappings.Add(field.Column, field.Column);
-        }
-
-        using var reader = new ListItemDataReader(List.ItemCollection, _batchFields, snapDate);
-        await bulkCopy.WriteToServerAsync(reader, CancellationToken).ConfigureAwait(false);
-
-        ProcessedItems = rowCount;
-        FailedItems = 0;
-
-        Logger.Log(1, $"[TransferData] Transfer completed. Processed: {ProcessedItems}, Failed: 0");
     }
 
     internal static object ConvertFieldValue(object obj) => obj switch
@@ -460,21 +378,6 @@ internal sealed class SQLInteraction : IDisposable
         return sb.ToString();
     }
 
-    private async Task EnsureMetadataTableAsync()
-    {
-        Command!.CommandText = @"
-IF OBJECT_ID(N'[Metadata]', N'U') IS NULL
-BEGIN
-    CREATE TABLE [Metadata]
-    (
-        [TableName] nvarchar(255) NOT NULL CONSTRAINT [PK_Metadata] PRIMARY KEY,
-        [LastRefreshDate] datetime2 NULL
-    );
-END";
-        Command.Parameters.Clear();
-        await Command.ExecuteNonQueryAsync(CancellationToken).ConfigureAwait(false);
-    }
-
     private static string? SQLFieldType(Field field) => field.TypeAsString switch
     {
         "Attachments" or "Boolean" => "[bit]",
@@ -495,83 +398,10 @@ END";
         return null;
     }
 
-    private async Task<DateTime?> GetLastSyncDateAsync()
-    {
-        Command!.CommandText = "SELECT LastRefreshDate FROM Metadata WHERE TableName = @TableName";
-        Command.Parameters.Clear();
-        Command.Parameters.AddWithValue("@TableName", TableName);
-        object? result = await Command.ExecuteScalarAsync(CancellationToken).ConfigureAwait(false);
-
-        if (result == null || result == DBNull.Value)
-        {
-            return null;
-        }
-
-        if (result is DateTime dt)
-        {
-            return DateTime.SpecifyKind(dt, DateTimeKind.Utc);
-        }
-
-        return DateTime.TryParse(
-            result.ToString(),
-            CultureInfo.InvariantCulture,
-            DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
-            out DateTime parsed)
-            ? parsed
-            : null;
-    }
-
-    private async Task UpdateMetadataAsync()
-    {
-        Logger.Log(1, $"[UpdateMetadata] Updating metadata for table: {TableName}");
-
-        Command!.CommandText = "DELETE FROM Metadata WHERE TableName = @TableName";
-        Command.Parameters.Clear();
-        Command.Parameters.AddWithValue("@TableName", TableName);
-        await Command.ExecuteNonQueryAsync(CancellationToken).ConfigureAwait(false);
-
-        Command.CommandText = "INSERT INTO Metadata (TableName, LastRefreshDate) VALUES (@TableName, @CurrentTime)";
-        Command.Parameters.Clear();
-        Command.Parameters.AddWithValue("@TableName", TableName);
-        Command.Parameters.AddWithValue("@CurrentTime", CurrentTime);
-        await Command.ExecuteNonQueryAsync(CancellationToken).ConfigureAwait(false);
-
-        Logger.Log(1, "[UpdateMetadata] Metadata updated successfully");
-    }
-
     private string GetKeyName(string key, int i = 1)
     {
         string testKey = i == 1 ? key : $"{key}{i}";
         return FNDictionary.ContainsKey(testKey) ? GetKeyName(key, i + 1) : testKey;
-    }
-
-    private void InitializeCommand()
-    {
-        Command = Connection!.CreateCommand();
-        Command.CommandTimeout = CommandTimeoutSeconds;
-    }
-
-    /// <summary>
-    /// Starts the write transaction only after all SharePoint data has been read and
-    /// transformed, so no database locks are held during network calls.
-    /// </summary>
-    private void BeginTransaction()
-    {
-        Transaction = Connection!.BeginTransaction($"{TableName} TXN");
-        Command!.Transaction = Transaction;
-    }
-
-    private void SafeRollback()
-    {
-        try
-        {
-            Transaction?.Rollback();
-            Logger.Log(1, "[SafeRollback] Transaction rolled back successfully");
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError("[SafeRollback] Failed to rollback transaction", ex);
-        }
     }
 
     private static string ToPascalCase(string text, bool internalName)
