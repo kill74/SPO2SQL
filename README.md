@@ -355,20 +355,18 @@ Operational properties:
 | Unit | `dotnet test SPO2SQL.sln` | Mapping, CAML, retry, options, logging, reader conversion |
 | SQL integration | `SPO2SQL_TEST_SQL_CONNECTION=... dotnet test tests/SPO2SQL.IntegrationTests` | Staging upsert, checkpoint atomicity, rollback, soft delete, locking, additive migration |
 
-The integration suite needs a SQL Server instance (a container is enough):
+The integration suite needs a SQL Server instance (a container is enough).
+`deployment/sqlserver-integration-tests.sh` starts a disposable container,
+waits until it is ready, runs the suite, and removes the container:
 
 ```bash
-docker run -d --name spo2sql-sql -e ACCEPT_EULA=Y \
-  -e MSSQL_SA_PASSWORD='YourStrong!Passw0rd' -p 1433:1433 \
-  mcr.microsoft.com/mssql/server:2022-latest
-
-export SPO2SQL_TEST_SQL_CONNECTION="Server=localhost,1433;Database=master;User Id=sa;Password=YourStrong!Passw0rd;TrustServerCertificate=true"
-dotnet test tests/SPO2SQL.IntegrationTests
+./deployment/sqlserver-integration-tests.sh
 ```
 
-Without that variable the integration tests fail loudly rather than passing
-without running — set it (e.g. to a Docker SQL Server) to run them. Each run
-creates and drops a throwaway database.
+To run against an existing server instead, set `SPO2SQL_TEST_SQL_CONNECTION`
+and run `dotnet test tests/SPO2SQL.IntegrationTests` directly. Without that
+variable the integration tests fail loudly rather than passing without
+running. Each run creates and drops a throwaway database.
 
 ---
 

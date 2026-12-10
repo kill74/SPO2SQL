@@ -24,13 +24,17 @@ types are enforced — please fix warnings instead of suppressing them broadly.
 ### SQL integration tests (opt-in)
 
 The integration suite needs a real SQL Server (a container is enough); without
-the connection variable the tests fail loudly instead of passing silently:
+the connection variable the tests fail loudly instead of passing silently.
+`deployment/sqlserver-integration-tests.sh` starts a disposable container,
+waits until it is ready, runs the suite, and removes the container:
 
 ```bash
-docker run -d --name spo2sql-sql -e ACCEPT_EULA=Y \
-  -e MSSQL_SA_PASSWORD='YourStrong!Passw0rd' -p 1433:1433 \
-  mcr.microsoft.com/mssql/server:2022-latest
+./deployment/sqlserver-integration-tests.sh
+```
 
+To run against an existing server instead:
+
+```bash
 export SPO2SQL_TEST_SQL_CONNECTION="Server=localhost,1433;Database=master;User Id=sa;Password=YourStrong!Passw0rd;TrustServerCertificate=true"
 dotnet test tests/SPO2SQL.IntegrationTests
 ```
