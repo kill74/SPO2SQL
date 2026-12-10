@@ -25,10 +25,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup .NET 8.0
+      - name: Setup .NET 10.0
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '10.0.x'
 
       - name: Cache NuGet packages
         uses: actions/cache@v4
@@ -57,6 +57,23 @@ jobs:
           path: ./TestResults/
           retention-days: 14
 
+      # Ratchet gate: overall line coverage is currently ~9% because most
+      # SharePoint-bound code cannot run offline. Fail below 7% and raise
+      # this threshold as coverage improves; do not lower it.
+      - name: Enforce minimum line coverage (7%)
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Recurse -Filter '*.cobertura.xml' TestResults
+          $valid = 0; $covered = 0
+          foreach ($file in $files) {
+            [xml]$xml = Get-Content $file.FullName
+            $valid += [int]$xml.coverage.'lines-valid'
+            $covered += [int]$xml.coverage.'lines-covered'
+          }
+          $rate = if ($valid -gt 0) { [math]::Round(100.0 * $covered / $valid, 1) } else { 0 }
+          Write-Host "Line coverage: $covered/$valid = $rate% (threshold 7%)"
+          if ($rate -lt 7) { throw "Line coverage $rate% is below the 7% ratchet threshold." }
+
       - name: Audit NuGet packages
         run: dotnet restore --force /p:NuGetAudit=true /p:NuGetAuditMode=all /p:NuGetAuditLevel=moderate
 
@@ -68,10 +85,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup .NET 8.0
+      - name: Setup .NET 10.0
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '10.0.x'
 
       - name: Restore dependencies
         run: dotnet restore

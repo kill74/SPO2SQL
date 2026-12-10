@@ -1,0 +1,81 @@
+name: Release
+
+# Push a tag like v2.1.0 to build per-RID publish bundles and attach them to
+# a GitHub release. The application is framework-dependent: the target host
+# needs the .NET 10 runtime. See docs/OPERATIONS.md for deployment steps.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Publish (${{ matrix.rid }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [linux-x64, win-x64]
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10.0
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore
+        run: dotnet restore SPO2SQL.sln
+
+      - name: Build and test
+        run: |
+          dotnet build SPO2SQL.sln --no-restore -c Release -warnaserror
+          dotnet test SPO2SQL.sln --no-build -c Release
+
+      - name: Publish
+        run: >
+          dotnet publish src/SPO2SQL.Console/SPO2SQL.Console.csproj
+          -c Release --no-restore -r ${{ matrix.rid }} --self-contained false
+          -o publish/${{ matrix.rid }}
+
+      - name: Bundle
+        run: |
+          cd publish/${{ matrix.rid }}
+          zip -r ../../spo2sql-${GITHUB_REF_NAME}-${{ matrix.rid }}.zip . -x '*.pdb'
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: spo2sql-${{ matrix.rid }}
+          path: spo2sql-${{ matrix.rid }}.zip
+          retention-days: 30
+
+  release:
+    name: GitHub release
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download bundles
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            artifacts/*.zip

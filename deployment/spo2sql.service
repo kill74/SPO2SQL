@@ -1,0 +1,21 @@
+[Unit]
+Description=SPO2SQL SharePoint to SQL synchronizer (one-shot run)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=spo2sql
+Group=spo2sql
+WorkingDirectory=/opt/spo2sql
+EnvironmentFile=-/etc/spo2sql/spo2sql.env
+ExecStart=/opt/spo2sql/SPO2SQL.Console
+# Run-to-completion job: never auto-restart. Schedule with spo2sql.timer,
+# or start manually with `systemctl start spo2sql.service`.
+Restart=no
+# Allow graceful rollback of an in-flight list (Application:ShutdownTimeoutSeconds, default 300).
+TimeoutStopSec=320
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

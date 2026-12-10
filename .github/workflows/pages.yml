@@ -29,14 +29,23 @@ jobs:
           test -f docs/assets/style.css
           test -f docs/assets/script.js
 
-          # Every local href/src in index.html must resolve to a file in docs/.
+          # Every local href/src in index.html must resolve to a file in
+          # docs/ — either verbatim or as the Markdown source of a rendered
+          # page (OPERATIONS.html <- OPERATIONS.md).
           while IFS= read -r target; do
             case "$target" in
               http://*|https://*|'#'*|mailto:*) continue ;;
               data:*) continue ;;
             esac
-            path="docs/${target%%#*}"
-            test -f "$path" || { echo "Missing local asset: $path"; exit 1; }
+            rel="${target%%#*}"
+            path="docs/$rel"
+            mdpath="docs/${rel%.html}.md"
+            if [[ "$rel" == */ ]]; then
+              # Directory link rendered from its README.md (readme-index).
+              test -f "docs/${rel}README.md" || { echo "Missing local asset: docs/${rel}README.md"; exit 1; }
+            else
+              test -f "$path" || test -f "$mdpath" || { echo "Missing local asset: $path"; exit 1; }
+            fi
             echo "OK: $target"
           done < <(grep -oE '(href|src)="[^"]+"' docs/index.html | cut -d'"' -f2)
 
@@ -61,10 +70,18 @@ jobs:
       - name: Configure Pages
         uses: actions/configure-pages@v5
 
+      # Renders docs/*.md with Jekyll (see docs/_config.yml); the custom
+      # index.html landing page is copied through unchanged.
+      - name: Build site with Jekyll
+        uses: actions/jekyll-build-pages@v1
+        with:
+          source: docs
+          destination: _site
+
       - name: Upload site artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: docs
+          path: _site
 
       - name: Deploy
         id: deployment

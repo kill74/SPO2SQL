@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily SPO2SQL synchronizer run
+
+[Timer]
+# Adjust to your sync window. Persistent=true runs a missed timer on boot.
+OnCalendar=daily
+Persistent=true
+Unit=spo2sql.service
+
+[Install]
+WantedBy=timers.target
