@@ -28,6 +28,9 @@ public sealed record SyncSettings
     /// <summary>Days to keep soft-deleted rows before hard deletion. 0 disables retention.</summary>
     public int SoftDeleteRetentionDays { get; init; }
 
+    /// <summary>Allow a zero-item full sync to soft-delete a non-empty target.</summary>
+    public bool AllowEmptyFullSync { get; init; }
+
     public int BatchSize { get; init; } = 500;
 
     /// <summary>Items requested per SharePoint page (fallback already resolved by the host).</summary>
@@ -44,7 +47,14 @@ public sealed record SyncSettings
 
     public int MaxParallelLists { get; init; } = 8;
 
+    /// <summary>SharePoint/CSOM request timeout in seconds (SharePoint:TimeoutSeconds).</summary>
+    public int SharePointTimeoutSeconds { get; init; } = 120;
+
     public string? LegacyConfigPath { get; init; }
+
+    public override string ToString() =>
+        $"SyncSettings {{ SiteUrl = {SiteUrl}, SqlConnectionString = ***, Username = ***, Password = ***, " +
+        $"TenantId = {TenantId}, ClientId = {ClientId}, CertificatePath = {CertificatePath}, CertificatePassword = *** }}";
 
     public bool HasAppOnlyAuth =>
         !string.IsNullOrWhiteSpace(TenantId) &&

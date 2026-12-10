@@ -15,6 +15,10 @@ public class Context : IDisposable
     /// </summary>
     private static readonly ConcurrentDictionary<string, (string Title, string Url)> s_siteMetadata = new(StringComparer.OrdinalIgnoreCase);
 
+    // Per-site gates so parallel lists for the same site load its metadata once
+    // instead of all missing the cache simultaneously.
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> s_siteMetadataLocks = new(StringComparer.OrdinalIgnoreCase);
+
     internal Web? web;
 
     public string Site { get; set; } = string.Empty;
@@ -22,6 +26,9 @@ public class Context : IDisposable
     public SPOUser SPOUser { get; set; } = null!;
 
     public ClientContext Ctx { get; set; } = null!;
+
+    /// <summary>CSOM request timeout in seconds. Values &lt;= 0 leave the CSOM default untouched.</summary>
+    public int TimeoutSeconds { get; set; } = 120;
 
     public async Task BuildContextAsync(CancellationToken cancellationToken = default)
     {
@@ -33,11 +40,21 @@ public class Context : IDisposable
             string url = $"{baseUrl.TrimEnd('/')}/{Site?.TrimStart('/') ?? throw new InvalidOperationException("Site is not set. Set the Site property before building context.")}";
             Logger.LogDebug($"Building SharePoint context for: {url}");
 
-            var clientContext = new ClientContext(url);
+            // Validate before allocating the context so a failure cannot leak it.
             ArgumentNullException.ThrowIfNull(SPOUser);
+
+            var clientContext = new ClientContext(url);
+            if (TimeoutSeconds > 0)
+            {
+                clientContext.RequestTimeout = TimeoutSeconds * 1000;
+            }
+
             SPOUser.ApplyAuthentication(clientContext, url);
 
+            ClientContext? previousContext = Ctx;
             Ctx = clientContext;
+            previousContext?.Dispose();
+
             Web currentWeb = Ctx.Web;
             web = currentWeb;
 
@@ -47,10 +64,26 @@ public class Context : IDisposable
             }
             else
             {
-                Ctx.Load(currentWeb, w => w.Title, w => w.Url);
-                await ExecuteQueryAsync(cancellationToken).ConfigureAwait(false);
-                s_siteMetadata.TryAdd(url, (currentWeb.Title, currentWeb.Url));
-                Logger.LogDebug($"SharePoint context established successfully for site: {currentWeb.Title}");
+                SemaphoreSlim siteLock = s_siteMetadataLocks.GetOrAdd(url, static _ => new SemaphoreSlim(1, 1));
+                await siteLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    if (s_siteMetadata.TryGetValue(url, out cached))
+                    {
+                        Logger.LogDebug($"SharePoint context established for cached site: {cached.Title}");
+                    }
+                    else
+                    {
+                        Ctx.Load(currentWeb, w => w.Title, w => w.Url);
+                        await ExecuteQueryAsync(cancellationToken).ConfigureAwait(false);
+                        s_siteMetadata.TryAdd(url, (currentWeb.Title, currentWeb.Url));
+                        Logger.LogDebug($"SharePoint context established successfully for site: {currentWeb.Title}");
+                    }
+                }
+                finally
+                {
+                    siteLock.Release();
+                }
             }
         }
         catch (Exception ex)
@@ -69,6 +102,7 @@ public class Context : IDisposable
     public void Dispose()
     {
         Ctx?.Dispose();
+        web = null;
         GC.SuppressFinalize(this);
     }
 

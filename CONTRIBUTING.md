@@ -23,8 +23,8 @@ types are enforced — please fix warnings instead of suppressing them broadly.
 
 ### SQL integration tests (opt-in)
 
-The integration suite needs a real SQL Server (a container is enough) and
-returns early without the connection variable:
+The integration suite needs a real SQL Server (a container is enough); without
+the connection variable the tests fail loudly instead of passing silently:
 
 ```bash
 docker run -d --name spo2sql-sql -e ACCEPT_EULA=Y \

@@ -125,57 +125,60 @@ public static class ConfigurationReader
                 }
             }
 
+            // Compute under the lock: XmlDocument queries are not
+            // thread-safe and parallel lists race here on first use.
+            // Re-resolve the document inside the lock so a concurrent
+            // SetConfigPath cannot poison the new path's cache with results
+            // parsed from the old document.
             lock (Lock)
             {
                 if (_globalSelectedColumnsCached)
                 {
                     return _globalSelectedColumnsCache;
                 }
-            }
 
-            var columnNodes = document.SelectNodes("//Configuration/ReplicationConfiguration/SelectColumns/column");
+                document = ReferenceEquals(document, _xmlDoc) ? document : LoadConfig();
 
-            Dictionary<string, ColumnMapping>? result = null;
-            if (columnNodes == null || columnNodes.Count == 0)
-            {
-                Logger.Log(2, "No specific columns configured. All columns will be included.");
-            }
-            else
-            {
-                var columnMappings = new Dictionary<string, ColumnMapping>(StringComparer.OrdinalIgnoreCase);
+                var columnNodes = document.SelectNodes("//Configuration/ReplicationConfiguration/SelectColumns/column");
 
-                foreach (XmlNode node in columnNodes)
+                Dictionary<string, ColumnMapping>? result = null;
+                if (columnNodes == null || columnNodes.Count == 0)
                 {
-                    var sourceAttr = node.Attributes?["source"];
-                    if (sourceAttr == null)
+                    Logger.Log(2, "No specific columns configured. All columns will be included.");
+                }
+                else
+                {
+                    var columnMappings = new Dictionary<string, ColumnMapping>(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (XmlNode node in columnNodes)
                     {
-                        continue;
+                        var sourceAttr = node.Attributes?["source"];
+                        if (sourceAttr == null)
+                        {
+                            continue;
+                        }
+
+                        var destAttr = node.Attributes?["destination"];
+                        var ignoreAttr = node.Attributes?["ignore"];
+
+                        var mapping = new ColumnMapping
+                        {
+                            Source = sourceAttr.Value,
+                            Destination = destAttr?.Value ?? sourceAttr.Value,
+                            Ignore = ParseBoolean(ignoreAttr?.Value, false)
+                        };
+
+                        columnMappings[mapping.Source] = mapping;
+                        Logger.Log(1, $"Added column mapping: {mapping.Source} -> {mapping.Destination} (Ignore: {mapping.Ignore})");
                     }
 
-                    var destAttr = node.Attributes?["destination"];
-                    var ignoreAttr = node.Attributes?["ignore"];
-
-                    var mapping = new ColumnMapping
-                    {
-                        Source = sourceAttr.Value,
-                        Destination = destAttr?.Value ?? sourceAttr.Value,
-                        Ignore = ParseBoolean(ignoreAttr?.Value, false)
-                    };
-
-                    columnMappings[mapping.Source] = mapping;
-                    Logger.Log(1, $"Added column mapping: {mapping.Source} -> {mapping.Destination} (Ignore: {mapping.Ignore})");
+                    result = columnMappings.Count > 0 ? columnMappings : null;
                 }
 
-                result = columnMappings.Count > 0 ? columnMappings : null;
-            }
-
-            lock (Lock)
-            {
                 _globalSelectedColumnsCache = result;
                 _globalSelectedColumnsCached = true;
+                return result;
             }
-
-            return result;
         }
         catch (Exception ex) when (ex is not InvalidOperationException)
         {
@@ -186,59 +189,56 @@ public static class ConfigurationReader
 
     public static HashSet<string>? GetIgnoredColumns()
     {
-        lock (Lock)
-        {
-            if (_ignoredColumnsCached)
-            {
-                return _ignoredColumnsCache;
-            }
-        }
-
-        XmlDocument document = LoadConfig();
-
         try
         {
-            HashSet<string>? result;
-
-            var columnNodes = document.SelectNodes("//Configuration/ReplicationConfiguration/GlobalIgnore/Column");
-
-            if (columnNodes == null || columnNodes.Count == 0)
+            // Locked compute (see GetSelectedColumns): no concurrent
+            // SelectNodes on the shared XmlDocument, no stale-cache stores.
+            lock (Lock)
             {
-                Logger.Log(2, "No columns configured to ignore.");
-                result = null;
-            }
-            else
-            {
-                var ignoredColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                foreach (XmlNode node in columnNodes)
+                if (_ignoredColumnsCached)
                 {
-                    if (!string.IsNullOrWhiteSpace(node.InnerText))
-                    {
-                        string columnName = node.InnerText.Trim();
-                        ignoredColumns.Add(columnName);
-                    }
+                    return _ignoredColumnsCache;
                 }
 
-                if (ignoredColumns.Count == 0)
+                XmlDocument document = LoadConfig();
+
+                HashSet<string>? result;
+
+                var columnNodes = document.SelectNodes("//Configuration/ReplicationConfiguration/GlobalIgnore/Column");
+
+                if (columnNodes == null || columnNodes.Count == 0)
                 {
-                    Logger.Log(2, "No valid columns specified to ignore.");
+                    Logger.Log(2, "No columns configured to ignore.");
                     result = null;
                 }
                 else
                 {
-                    Logger.Log(2, "Total ignored columns: " + ignoredColumns.Count);
-                    result = ignoredColumns;
-                }
-            }
+                    var ignoredColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            lock (Lock)
-            {
+                    foreach (XmlNode node in columnNodes)
+                    {
+                        if (!string.IsNullOrWhiteSpace(node.InnerText))
+                        {
+                            string columnName = node.InnerText.Trim();
+                            ignoredColumns.Add(columnName);
+                        }
+                    }
+
+                    if (ignoredColumns.Count == 0)
+                    {
+                        Logger.Log(2, "No valid columns specified to ignore.");
+                        result = null;
+                    }
+                    else
+                    {
+                        Logger.Log(2, "Total ignored columns: " + ignoredColumns.Count);
+                        result = ignoredColumns;
+                    }
+                }
                 _ignoredColumnsCache = result;
                 _ignoredColumnsCached = true;
+                return result;
             }
-
-            return result;
         }
         catch (Exception ex) when (ex is not InvalidOperationException)
         {
@@ -266,8 +266,13 @@ public static class ConfigurationReader
         try
         {
             XmlDocument document = LoadConfig();
-            var spNode = document.SelectSingleNode("//Configuration/SharePoint");
-            var baseUrlNode = spNode?.SelectSingleNode("BaseUrl");
+            XmlNode? spNode;
+            XmlNode? baseUrlNode;
+            lock (Lock)
+            {
+                spNode = document.SelectSingleNode("//Configuration/SharePoint");
+                baseUrlNode = spNode?.SelectSingleNode("BaseUrl");
+            }
             if (baseUrlNode == null)
             {
                 Logger.LogDebug("SharePoint BaseUrl not configured in XML, using default.");
@@ -289,83 +294,6 @@ public static class ConfigurationReader
             Logger.LogDebug($"Error retrieving SharePoint base URL: {ex.Message}");
             return null;
         }
-    }
-
-    public static IEnumerable<SharePointListConfig> GetSharePointListConfigurations()
-    {
-        XmlDocument document = LoadConfig();
-
-        try
-        {
-            var listNodes = document.SelectNodes("//Configuration/ReplicationConfiguration/SharePointLists/List");
-            if (listNodes == null || listNodes.Count == 0)
-            {
-                Logger.Log(2, "No SharePoint list configurations found.");
-                return Enumerable.Empty<SharePointListConfig>();
-            }
-
-            var configurations = new List<SharePointListConfig>();
-
-            foreach (XmlNode listNode in listNodes)
-            {
-                var config = new SharePointListConfig
-                {
-                    SiteUrl = GetNodeValue(listNode, "SiteUrl"),
-                    ListTitle = GetNodeValue(listNode, "ListTitle"),
-                    SqlTable = GetNodeValue(listNode, "SqlTable"),
-                    AutoAddNewColumns = GetNodeValueBool(listNode, "AutoAddNewColumns", true),
-                    Disabled = GetNodeValueBool(listNode, "Disabled", false)
-                };
-
-                if (IsValidListConfig(config))
-                {
-                    configurations.Add(config);
-                    Logger.Log(1, "Loaded configuration for list: " + config.ListTitle);
-                }
-            }
-
-            return configurations;
-        }
-        catch (Exception ex) when (ex is not InvalidOperationException)
-        {
-            Logger.LogError("Error reading SharePoint list configurations", ex);
-            throw new InvalidOperationException("Failed to read SharePoint list configurations.", ex);
-        }
-    }
-
-    private static string GetNodeValue(XmlNode parentNode, string nodeName)
-    {
-        var node = parentNode.SelectSingleNode(nodeName);
-        return node?.InnerText.Trim() ?? string.Empty;
-    }
-
-    private static bool GetNodeValueBool(XmlNode parentNode, string nodeName, bool defaultValue)
-    {
-        string value = GetNodeValue(parentNode, nodeName);
-        return bool.TryParse(value, out bool result) ? result : defaultValue;
-    }
-
-    private static bool IsValidListConfig(SharePointListConfig config)
-    {
-        if (string.IsNullOrEmpty(config.SiteUrl))
-        {
-            Logger.Log(1, "Invalid configuration: SiteUrl is required.");
-            return false;
-        }
-
-        if (string.IsNullOrEmpty(config.ListTitle))
-        {
-            Logger.Log(1, "Invalid configuration: ListTitle is required.");
-            return false;
-        }
-
-        if (string.IsNullOrEmpty(config.SqlTable))
-        {
-            Logger.Log(1, "Invalid configuration: SqlTable is required.");
-            return false;
-        }
-
-        return true;
     }
 
     public static Dictionary<string, ListConfiguration>? GetListConfigurations()
@@ -462,15 +390,6 @@ public static class ConfigurationReader
 
         return columnMappings.Count > 0 ? columnMappings : null;
     }
-}
-
-public sealed class SharePointListConfig
-{
-    public string SiteUrl { get; set; } = string.Empty;
-    public string ListTitle { get; set; } = string.Empty;
-    public string SqlTable { get; set; } = string.Empty;
-    public bool AutoAddNewColumns { get; set; }
-    public bool Disabled { get; set; }
 }
 
 public sealed class ColumnMapping

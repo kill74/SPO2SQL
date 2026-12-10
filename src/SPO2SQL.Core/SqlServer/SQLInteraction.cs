@@ -10,7 +10,7 @@ using SPO2SQL.XmlConfig;
 
 namespace SPO2SQL.SqlServer;
 
-internal sealed class SQLInteraction : IDisposable
+internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
 {
     private static readonly HashSet<string> ValidSqlTypes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -67,6 +67,17 @@ internal sealed class SQLInteraction : IDisposable
     /// <summary>Rows sent to SQL Server per bulk-copy batch.</summary>
     public int BatchSize { get; set; } = 80;
 
+    /// <summary>
+    /// The validated SQL connection string (from SyncSettings). This is the
+    /// sole source for the sync itself — health checks and encryption
+    /// enforcement validate this same string. Falls back to the legacy
+    /// credential chain only when unset (direct library use).
+    /// </summary>
+    public string ConnectionString { get; set; } = string.Empty;
+
+    /// <summary>Allow a full sync that read 0 items to soft-delete a non-empty target.</summary>
+    public bool AllowEmptyFullSync { get; set; }
+
     /// <summary>Days to keep soft-deleted rows before hard deletion. 0 disables retention.</summary>
     public int SoftDeleteRetentionDays { get; set; }
 
@@ -98,6 +109,8 @@ internal sealed class SQLInteraction : IDisposable
         string trimmed = dataType.Trim();
         if (!ValidSqlTypes.Contains(trimmed))
         {
+            Logger.LogWarning(
+                $"Configured SQL type '{trimmed}' is not recognized; using the inferred type instead.");
             return null;
         }
 
@@ -113,10 +126,29 @@ internal sealed class SQLInteraction : IDisposable
 
     public void Dispose()
     {
-        // Disposing the connection releases the session-scoped synchronization lock.
         Connection?.Dispose();
         Connection = null;
         _store = null;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        // Release the session sync lock explicitly *before* disposing the
+        // connection: with pooling, Dispose returns the physical session to
+        // the pool rather than ending it, so the lock would outlive the sync.
+        if (_store != null)
+        {
+            try
+            {
+                await _store.ReleaseSyncLockAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("[Dispose] Failed to release sync lock", ex);
+            }
+        }
+
+        Dispose();
     }
 
     public async Task BuildAsync()
@@ -125,16 +157,32 @@ internal sealed class SQLInteraction : IDisposable
 
         // A retry re-enters BuildAsync; never leak the previous connection (and the
         // synchronization lock it holds) when that happens.
+        if (_store != null)
+        {
+            try
+            {
+                await _store.ReleaseSyncLockAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("[Build] Failed to release sync lock before rebuild", ex);
+            }
+        }
+
         Connection?.Dispose();
         Connection = null;
         _store = null;
 
         Logger.Log(1, "[Build] Starting SQL build process for list: " + List.Name);
 
-        var connection = new SqlConnection(ConfigurationReader.GetSqlConnectionString());
+        string connectionString = !string.IsNullOrWhiteSpace(ConnectionString)
+            ? ConnectionString
+            : ConfigurationReader.GetSqlConnectionString();
+        var connection = new SqlConnection(connectionString);
+        // Track immediately so a failed OpenAsync is cleaned up by Dispose/retry.
+        Connection = connection;
         Logger.Log(1, "[Build] Establishing SQL connection...");
         await connection.OpenAsync(CancellationToken).ConfigureAwait(false);
-        Connection = connection;
 
         var store = new SqlSyncStore(connection, ToPascalCase(List.Name, false), CommandTimeoutSeconds);
         _store = store;
@@ -220,6 +268,7 @@ internal sealed class SQLInteraction : IDisposable
                 // is bulk-copied into staging as it is read.
                 Items = [],
                 BatchSize = BatchSize,
+                AllowEmptyFullSync = AllowEmptyFullSync,
                 FullSync = fullSync || _readIsComplete
             };
 
@@ -249,10 +298,12 @@ internal sealed class SQLInteraction : IDisposable
             // matching the rolled-back staging of the failed attempt.
             var retryPolicy = new RetryPolicy(MaxRetries, InitialRetryDelayMs);
             ApplyResult result = await retryPolicy.ExecuteWithRetryAsync(
-                () =>
+                async () =>
                 {
                     itemsRead = 0;
-                    return store.ApplyPagedAsync(request, StreamItems(), CancellationToken);
+                    await store.EnsureConnectionForRetryAsync(CancellationToken).ConfigureAwait(false);
+                    return await store.ApplyPagedAsync(request, StreamItems(), CancellationToken)
+                        .ConfigureAwait(false);
                 },
                 CancellationToken,
                 $"Apply SQL batch for '{List.Name}'").ConfigureAwait(false);
@@ -272,6 +323,10 @@ internal sealed class SQLInteraction : IDisposable
                 {
                     await store.DeleteExpiredSoftDeletedAsync(
                         SoftDeleteRetentionDays, DateTime.UtcNow, CancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
                 }
                 catch (Exception retentionEx)
                 {
@@ -303,16 +358,36 @@ internal sealed class SQLInteraction : IDisposable
         }
     }
 
-    private static async Task TryRecordSyncRunAsync(SqlSyncStore store, SyncRunRecord record)
+    private async Task TryRecordSyncRunAsync(SqlSyncStore store, SyncRunRecord record)
     {
         try
         {
             await store.RecordSyncRunAsync(record, CancellationToken.None).ConfigureAwait(false);
+            return;
         }
         catch (Exception ex)
         {
-            // History recording must never mask the sync outcome.
-            Logger.LogError("[Apply] Failed to record sync run history", ex);
+            // History recording must never mask the sync outcome. When the
+            // failure was the connection itself, retry once on a fresh
+            // connection — durable history matters most exactly then.
+            Logger.LogError("[Apply] Failed to record sync run history; retrying on a fresh connection", ex);
+        }
+
+        if (string.IsNullOrWhiteSpace(ConnectionString))
+        {
+            return;
+        }
+
+        try
+        {
+            await using var connection = new SqlConnection(ConnectionString);
+            await connection.OpenAsync(CancellationToken.None).ConfigureAwait(false);
+            var freshStore = new SqlSyncStore(connection, record.TableName, CommandTimeoutSeconds);
+            await freshStore.RecordSyncRunAsync(record, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError("[Apply] Failed to record sync run history on a fresh connection", ex);
         }
     }
 
@@ -333,43 +408,38 @@ internal sealed class SQLInteraction : IDisposable
                 continue;
             }
 
-            try
+            // Fail fast on unexpected per-field errors: catching and
+            // continuing here would silently drop the column from the
+            // destination schema while the run still records Completed.
+            string columnName = field.InternalName;
+
+            if (ColumnMappings != null)
             {
-                string columnName = field.InternalName;
-
-                if (ColumnMappings != null)
+                if (ColumnMappings.TryGetValue(columnName, out var mapping))
                 {
-                    if (ColumnMappings.TryGetValue(columnName, out var mapping))
+                    if (mapping.Ignore)
                     {
-                        if (mapping.Ignore)
-                        {
-                            ignoredFields++;
-                            continue;
-                        }
+                        ignoredFields++;
+                        continue;
+                    }
 
-                        string destinationName = mapping.Destination;
-                        FNDictionary.Add(GetKeyName(destinationName, 1), field);
-                        processedFields++;
-                    }
-                    else
-                    {
-                        skippedFields++;
-                    }
-                }
-                else if (ignoredColumns != null && ignoredColumns.Contains(columnName))
-                {
-                    ignoredFields++;
+                    string destinationName = mapping.Destination;
+                    FNDictionary.Add(GetKeyName(destinationName, 1), field);
+                    processedFields++;
                 }
                 else
                 {
-                    FNDictionary.Add(GetKeyName(columnName, 1), field);
-                    processedFields++;
+                    skippedFields++;
                 }
             }
-            catch (Exception ex)
+            else if (ignoredColumns != null && ignoredColumns.Contains(columnName))
             {
-                skippedFields++;
-                Logger.LogError($"Failed to process field '{field.Title}'", ex);
+                ignoredFields++;
+            }
+            else
+            {
+                FNDictionary.Add(GetKeyName(columnName, 1), field);
+                processedFields++;
             }
         }
 
@@ -430,6 +500,7 @@ internal sealed class SQLInteraction : IDisposable
         FieldUrlValue url => (object?)url.Url ?? DBNull.Value,
         ContentTypeId ctId => ctId.StringValue,
         DateTime dt => dt,
+        string[] choices => choices.Length > 0 ? string.Join("; ", choices) : DBNull.Value,
         FieldUserValue[] users => users.Length > 0 ? JoinLookupIds(users) : DBNull.Value,
         FieldLookupValue[] lookups => lookups.Length > 0 ? JoinLookupIds(lookups) : DBNull.Value,
         null => DBNull.Value,
@@ -486,7 +557,7 @@ internal sealed class SQLInteraction : IDisposable
     {
         "Attachments" or "Boolean" => "[bit]",
         "Calculated" => "[sql_variant]",
-        "Choice" or "File" or "LookupMulti" or "Note" or "Text" or "URL" or
+        "Choice" or "MultiChoice" or "File" or "LookupMulti" or "Note" or "Text" or "URL" or
         "UserMulti" or "ContentTypeId" => "[nvarchar](MAX)",
         "Counter" or "Integer" or "ModStat" or "User" => "[int]",
         "Currency" or "Number" => "[float]",
@@ -508,7 +579,7 @@ internal sealed class SQLInteraction : IDisposable
         return FNDictionary.ContainsKey(testKey) ? GetKeyName(key, i + 1) : testKey;
     }
 
-    private static string ToPascalCase(string text, bool internalName)
+    internal static string ToPascalCase(string text, bool internalName)
     {
         if (string.IsNullOrEmpty(text))
         {

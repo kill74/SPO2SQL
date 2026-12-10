@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
@@ -8,6 +9,15 @@ using Microsoft.SharePoint.Client;
 using SPO2SQL.Logging;
 
 namespace SPO2SQL.SharePoint;
+
+/// <summary>
+/// Raised when a <see cref="RetryPolicy"/> exhausts its attempts. Distinct so
+/// outer retry layers can tell "already retried to exhaustion" apart from a
+/// fresh transient failure instead of multiplying attempts (4x4=16) across
+/// nested policies.
+/// </summary>
+internal sealed class RetryExhaustedException(string message, Exception? innerException)
+    : InvalidOperationException(message, innerException);
 
 public class RetryPolicy
 {
@@ -52,7 +62,7 @@ public class RetryPolicy
                 attempt++;
                 if (attempt > _maxRetries)
                 {
-                    throw new InvalidOperationException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
+                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
                 }
 
                 int delayMs = CalculateBackoffDelay(attempt);
@@ -65,7 +75,7 @@ public class RetryPolicy
             }
         }
 
-        throw new InvalidOperationException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.");
+        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
     }
 
     public T ExecuteWithRetry<T>(Func<T> operation, CancellationToken cancellationToken, string operationName = "Unknown")
@@ -92,7 +102,7 @@ public class RetryPolicy
                 attempt++;
                 if (attempt > _maxRetries)
                 {
-                    throw new InvalidOperationException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
+                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
                 }
 
                 int delayMs = CalculateBackoffDelay(attempt);
@@ -105,7 +115,7 @@ public class RetryPolicy
             }
         }
 
-        throw new InvalidOperationException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.");
+        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
     }
 
     /// <summary>
@@ -137,7 +147,7 @@ public class RetryPolicy
                 attempt++;
                 if (attempt > _maxRetries)
                 {
-                    throw new InvalidOperationException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
+                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
                 }
 
                 // Honour a Retry-After header from the server (SharePoint
@@ -153,7 +163,7 @@ public class RetryPolicy
             }
         }
 
-        throw new InvalidOperationException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.");
+        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
     }
 
     public async Task ExecuteWithRetryAsync(
@@ -198,7 +208,7 @@ public class RetryPolicy
                 attempt++;
                 if (attempt > _maxRetries)
                 {
-                    throw new InvalidOperationException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
+                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
                 }
 
                 int delayMs = CalculateBackoffDelay(attempt);
@@ -211,7 +221,7 @@ public class RetryPolicy
             }
         }
 
-        throw new InvalidOperationException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.");
+        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
     }
 
     public void ExecuteWithRetry(Action operation, string operationName = "Unknown")
@@ -237,7 +247,7 @@ public class RetryPolicy
                 attempt++;
                 if (attempt > _maxRetries)
                 {
-                    throw new InvalidOperationException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
+                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
                 }
 
                 int delayMs = CalculateBackoffDelay(attempt);
@@ -250,7 +260,7 @@ public class RetryPolicy
             }
         }
 
-        throw new InvalidOperationException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.");
+        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
     }
 
     /// <summary>
@@ -272,6 +282,11 @@ public class RetryPolicy
             return false;
         }
 
+        if (ex is RetryExhaustedException)
+        {
+            return false;
+        }
+
         if (ex is SqlException sqlEx)
         {
             return sqlEx.Errors.Cast<SqlError>().Any(error => IsTransientSqlErrorNumber(error.Number));
@@ -282,19 +297,21 @@ public class RetryPolicy
         // only reads WebException headers, so RetryPolicy callers using
         // HttpClient rely on the exponential backoff here.
         if (ex is HttpRequestException httpEx &&
-            httpEx.StatusCode is HttpStatusCode.TooManyRequests
+            (httpEx.StatusCode is HttpStatusCode.TooManyRequests
                 or HttpStatusCode.ServiceUnavailable
                 or HttpStatusCode.RequestTimeout
-                or HttpStatusCode.GatewayTimeout)
+                or HttpStatusCode.GatewayTimeout ||
+             httpEx.StatusCode == null && HasSocketOrIoInner(httpEx)))
         {
             return true;
         }
 
         if (ex is ServerException serverEx)
         {
-            return serverEx.ServerErrorCode == -2147024891 ||
-                   serverEx.ServerErrorCode == -2130575339 ||
-                   serverEx.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase) ||
+            // Deterministic server codes (access denied, version conflict) are
+            // deliberately not transient: retrying with the same cached token
+            // and context cannot succeed.
+            return serverEx.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase) ||
                    serverEx.Message.Contains("throttl", StringComparison.OrdinalIgnoreCase) ||
                    serverEx.Message.Contains("service unavailable", StringComparison.OrdinalIgnoreCase);
         }
@@ -324,11 +341,6 @@ public class RetryPolicy
             return true;
         }
 
-        if (ex is OperationCanceledException)
-        {
-            return false;
-        }
-
         if (ex.InnerException != null)
         {
             return IsTransientError(ex.InnerException);
@@ -347,6 +359,26 @@ public class RetryPolicy
                    response.StatusCode == HttpStatusCode.RequestTimeout ||
                    (int)response.StatusCode == 429;
         }
+
+        // No response at all: DNS/connect/reset/timeout style failures are the
+        // classic transients (TLS/trust failures are deliberately excluded).
+        return webEx.Status is WebExceptionStatus.Timeout
+            or WebExceptionStatus.ConnectFailure
+            or WebExceptionStatus.NameResolutionFailure
+            or WebExceptionStatus.ReceiveFailure
+            or WebExceptionStatus.ConnectionClosed;
+    }
+
+    private static bool HasSocketOrIoInner(Exception ex)
+    {
+        for (Exception? current = ex.InnerException; current != null; current = current.InnerException)
+        {
+            if (current is SocketException or IOException)
+            {
+                return true;
+            }
+        }
+
         return false;
     }
 

@@ -15,6 +15,8 @@ namespace SPO2SQL.SharePoint.Graph;
 /// <see cref="HttpClient"/> must have BaseAddress
 /// <c>https://graph.microsoft.com/v1.0/</c> and the token provider must
 /// supply a Graph-scoped token (see <c>SPOUser.GetAccessTokenAsync(siteUrl, scope)</c>).
+/// The caller owns the <see cref="HttpClient"/> (e.g. from IHttpClientFactory);
+/// this reader never disposes it.
 /// See docs/GRAPH-SPIKE.md.
 /// </summary>
 internal sealed class GraphListReader
@@ -74,24 +76,27 @@ internal sealed class GraphListReader
 
     public async Task ResolveAsync(CancellationToken cancellationToken = default)
     {
-        if (_siteId != null)
+        if (_siteId != null && _listId != null)
         {
             return;
         }
 
-        var siteUri = new Uri(_siteUrl);
-        string path = string.Join(
-            "/",
-            siteUri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries)
-                .Select(Uri.EscapeDataString));
+        if (_siteId == null)
+        {
+            var siteUri = new Uri(_siteUrl);
+            string path = string.Join(
+                "/",
+                siteUri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(Uri.EscapeDataString));
 
-        string siteRequest = path.Length == 0
-            ? $"sites/{siteUri.Host}"
-            : $"sites/{siteUri.Host}:/{path}";
+            string siteRequest = path.Length == 0
+                ? $"sites/{siteUri.Host}"
+                : $"sites/{siteUri.Host}:/{path}";
 
-        using JsonDocument siteDocument = await GetJsonAsync(siteRequest, cancellationToken).ConfigureAwait(false);
-        _siteId = siteDocument.RootElement.GetProperty("id").GetString()
-            ?? throw new InvalidOperationException($"Graph site resolution returned no id for '{_siteUrl}'.");
+            using JsonDocument siteDocument = await GetJsonAsync(siteRequest, cancellationToken).ConfigureAwait(false);
+            _siteId = siteDocument.RootElement.GetProperty("id").GetString()
+                ?? throw new InvalidOperationException($"Graph site resolution returned no id for '{_siteUrl}'.");
+        }
 
         string escapedTitle = _listTitle.Replace("'", "''", StringComparison.Ordinal);
         string filter = Uri.EscapeDataString($"displayName eq '{escapedTitle}'");
@@ -115,12 +120,28 @@ internal sealed class GraphListReader
         await ResolveAsync(cancellationToken).ConfigureAwait(false);
 
         string? nextUrl = _initialDeltaLink ?? BuildFirstPageUrl();
+        bool deltaResynced = false;
 
         while (nextUrl != null)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            using JsonDocument document = await GetJsonAsync(nextUrl, cancellationToken).ConfigureAwait(false);
+            JsonDocument document;
+            try
+            {
+                document = await GetJsonAsync(nextUrl, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex) when (
+                ex.StatusCode == HttpStatusCode.Gone && _useDelta && !deltaResynced)
+            {
+                // Expired delta token: restart from a fresh delta enumeration
+                // (full resync) exactly once per read.
+                deltaResynced = true;
+                nextUrl = BuildFirstPageUrl();
+                continue;
+            }
+
+            using JsonDocument documentOwner = document;
             JsonElement root = document.RootElement;
 
             if (root.TryGetProperty("@microsoft.graph.deltaLink", out JsonElement deltaLink) &&
@@ -134,6 +155,15 @@ internal sealed class GraphListReader
             {
                 foreach (JsonElement item in values.EnumerateArray())
                 {
+                    // Delta tombstones carry id + a "deleted" facet and no
+                    // fields object. The spike skips them; production must
+                    // translate them into soft-deletes (see GRAPH-SPIKE.md).
+                    if (!GraphFieldConverter.TryGetProperty(item, "fields", out _) &&
+                        GraphFieldConverter.TryGetProperty(item, "deleted", out _))
+                    {
+                        continue;
+                    }
+
                     items.Add(GraphSyncItem.FromJson(item));
                 }
             }

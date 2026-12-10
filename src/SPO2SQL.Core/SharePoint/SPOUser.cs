@@ -22,7 +22,7 @@ public sealed class SPOUser : IDisposable
     // One cached token per OAuth scope. The previous single-slot cache thrashed
     // (a token POST per request) when parallel lists spanned multiple sites.
     private readonly ConcurrentDictionary<string, AuthenticationResult> _tokens = new(StringComparer.OrdinalIgnoreCase);
-    private bool _disposed;
+    private int _disposed;
 
     public string Username { get; }
 
@@ -101,7 +101,7 @@ public sealed class SPOUser : IDisposable
     /// </summary>
     public async Task<string> GetAccessTokenAsync(string siteUrl, string scope)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(siteUrl);
         ArgumentException.ThrowIfNullOrWhiteSpace(scope);
 
@@ -116,6 +116,8 @@ public sealed class SPOUser : IDisposable
         await _tokenLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+
             if (_tokens.TryGetValue(scope, out cached) &&
                 cached.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
             {
@@ -156,7 +158,15 @@ public sealed class SPOUser : IDisposable
         }
         finally
         {
-            _tokenLock.Release();
+            try
+            {
+                _tokenLock.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Dispose raced an in-flight acquisition; the disposed check on
+                // the next call surfaces the real state.
+            }
         }
     }
 
@@ -174,7 +184,9 @@ public sealed class SPOUser : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        // Flag first (atomic): concurrent token acquisitions must observe
+        // disposal before the semaphore/certificate are torn down.
+        if (Interlocked.Exchange(ref _disposed, 1) == 1)
         {
             return;
         }
@@ -182,7 +194,6 @@ public sealed class SPOUser : IDisposable
         _securePassword?.Dispose();
         _certificate?.Dispose();
         _tokenLock.Dispose();
-        _disposed = true;
         GC.SuppressFinalize(this);
     }
 }

@@ -8,6 +8,9 @@ public class HealthChecker
 {
     private readonly int _verbosity;
 
+    /// <summary>CSOM request timeout in seconds for SharePoint probes.</summary>
+    public int TimeoutSeconds { get; set; } = 120;
+
     public class HealthCheckResult
     {
         public bool IsHealthy { get; set; } = true;
@@ -125,6 +128,11 @@ public class HealthChecker
             }
 
             using var clientContext = new ClientContext(sharePointUrl);
+            if (TimeoutSeconds > 0)
+            {
+                clientContext.RequestTimeout = TimeoutSeconds * 1000;
+            }
+
             spoUser.ApplyAuthentication(clientContext, sharePointUrl);
 
             var web = clientContext.Web;
@@ -137,6 +145,10 @@ public class HealthChecker
                 {
                     Logger.Log(3, $"✓ SharePoint connectivity verified. Site: {web.Title}");
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -174,6 +186,10 @@ public class HealthChecker
         {
             AddError(result, $"SQL connectivity failed: {sqlEx.Message}");
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             AddError(result, $"SQL validation error: {ex.Message}");
@@ -205,6 +221,11 @@ public class HealthChecker
             }
 
             using var clientContext = new ClientContext(sharePointUrl);
+            if (TimeoutSeconds > 0)
+            {
+                clientContext.RequestTimeout = TimeoutSeconds * 1000;
+            }
+
             spoUser?.ApplyAuthentication(clientContext, sharePointUrl);
 
             var list = clientContext.Web.Lists.GetByTitle(listName);
@@ -217,6 +238,10 @@ public class HealthChecker
                 {
                     Logger.Log(3, $"✓ List '{listName}' is accessible ({list.ItemCount} items)");
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {

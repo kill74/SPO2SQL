@@ -13,6 +13,7 @@ public record ApplicationOptions
     [Required]
     public string Version { get; init; } = "2.1.0";
 
+    [EnumDataType(typeof(LogLevel), ErrorMessage = "LogLevel must be a defined log level.")]
     public LogLevel LogLevel { get; init; } = LogLevel.Information;
 
     public bool EnableMetrics { get; init; } = true;
@@ -23,6 +24,9 @@ public record ApplicationOptions
     /// disable metrics) so stdout stays reserved for logs.
     /// </summary>
     public bool EnableConsoleTelemetry { get; init; }
+
+    /// <summary>Publish distributed traces (independent of metrics).</summary>
+    public bool EnableTracing { get; init; } = true;
 
     /// <summary>Emit logs as single-line JSON (for log shippers/aggregators) instead of text.</summary>
     public bool JsonConsoleLogging { get; init; }

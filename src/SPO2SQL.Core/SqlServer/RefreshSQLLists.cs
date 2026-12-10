@@ -123,17 +123,20 @@ internal sealed class RefreshSQLLists
                 SPOUser = user,
                 Name = listName,
                 PageSize = settings.SharePointPageSize,
+                TimeoutSeconds = settings.SharePointTimeoutSeconds,
                 MaxRetries = settings.MaxRetries,
                 InitialRetryDelayMs = settings.InitialRetryDelayMs
             };
 
-            using var sqlInteraction = new SQLInteraction
+            await using var sqlInteraction = new SQLInteraction
             {
                 List = spoList,
                 DailyMode = daily,
                 CommandTimeoutSeconds = settings.CommandTimeoutSeconds,
                 BatchSize = settings.SqlBulkCopyBatchSize,
                 SoftDeleteRetentionDays = settings.SoftDeleteRetentionDays,
+                ConnectionString = settings.SqlConnectionString,
+                AllowEmptyFullSync = settings.AllowEmptyFullSync,
                 MaxRetries = settings.MaxRetries,
                 InitialRetryDelayMs = settings.InitialRetryDelayMs,
                 CancellationToken = cancellationToken

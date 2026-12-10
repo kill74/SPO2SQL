@@ -35,7 +35,7 @@ test:
   dependencies:
     - build
   script:
-    - dotnet test --no-build --collect:"XPlat Code Coverage" --results-directory:./TestResults/
+    - dotnet test --no-build --collect:"XPlat Code Coverage" --results-directory:./TestResults/ --filter "FullyQualifiedName!~IntegrationTests"
   artifacts:
     paths:
       - ./TestResults/

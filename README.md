@@ -1,11 +1,35 @@
+<div align="center">
+
+<img src="docs/assets/logo.svg" alt="SPO2SQL logo" width="96" />
+
 # SPO2SQL
 
-[![CI](https://github.com/kill74/SPO2SQL/actions/workflows/ci.yml/badge.svg)](https://github.com/kill74/SPO2SQL/actions/workflows/ci.yml)
-[![CodeQL](https://github.com/kill74/SPO2SQL/actions/workflows/codeql.yml/badge.svg)](https://github.com/kill74/SPO2SQL/actions/workflows/codeql.yml)
-[![.NET 10](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/kill74/SPO2SQL)](https://github.com/kill74/SPO2SQL/releases)
-[![Docs](https://img.shields.io/badge/docs-online-brightgreen)](https://kill74.github.io/SPO2SQL/)
+**SharePoint Online lists, replicated to SQL Server.**
+
+Streaming · Transactional · Checkpointed sync built for unattended scheduled runs —
+incremental watermarks, safe schema evolution, and app-only authentication.
+
+<p>
+  <a href="https://github.com/kill74/SPO2SQL/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kill74/SPO2SQL/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/kill74/SPO2SQL/actions/workflows/codeql.yml"><img alt="CodeQL" src="https://github.com/kill74/SPO2SQL/actions/workflows/codeql.yml/badge.svg" /></a>
+  <a href="https://dotnet.microsoft.com/"><img alt=".NET 10" src="https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&amp;logoColor=white" /></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" /></a>
+  <a href="https://github.com/kill74/SPO2SQL/releases"><img alt="Release" src="https://img.shields.io/github/v/release/kill74/SPO2SQL" /></a>
+  <a href="https://kill74.github.io/SPO2SQL/"><img alt="Docs" src="https://img.shields.io/badge/docs-online-brightgreen" /></a>
+</p>
+
+<p>
+  <a href="https://kill74.github.io/SPO2SQL/"><strong>Documentation site</strong></a> ·
+  <a href="https://github.com/kill74/SPO2SQL/releases">Releases</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="docs/OPERATIONS.md">Operations runbook</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="https://github.com/kill74/SPO2SQL/stargazers">★ Star</a>
+</p>
+
+<img src="docs/assets/demo.svg" alt="Example SPO2SQL terminal run" width="760" />
+
+</div>
 
 SPO2SQL is a .NET console service that replicates SharePoint Online list data into
 SQL Server. It is designed for unattended, scheduled execution: configuration is
@@ -21,6 +45,12 @@ The synchronizer is built around a small set of guarantees:
   can be replayed without creating duplicates.
 - **Safe schema evolution.** Destination tables are extended additively; the tool
   never drops or alters existing columns or data.
+
+<div align="center">
+  <a href="https://kill74.github.io/SPO2SQL/"><img src="docs/assets/site-screenshot.png" alt="SPO2SQL documentation site" width="760" /></a>
+  <br />
+  <sub>Documentation site — <a href="https://kill74.github.io/SPO2SQL/">kill74.github.io/SPO2SQL</a></sub>
+</div>
 
 ---
 
@@ -115,11 +145,25 @@ SPOtoSQL-Snapshots/            Historical .NET Framework source (reference only)
 
 ### Prerequisites
 
-- .NET SDK 10.0 (pinned through `global.json`)
+- .NET 10 runtime — or the .NET SDK 10.0 (pinned through `global.json`) if building
+  from source; the Release bundles are framework-dependent publishes
 - Network access to the target SharePoint Online site
 - SQL Server with `CREATE TABLE` / `ALTER` rights on the destination database
 - An app registration with SharePoint application permissions (recommended), or a
   legacy user account
+
+### Download a release binary
+
+No build required: grab `spo2sql-linux-x64.zip` or `spo2sql-win-x64.zip` from
+[Releases](https://github.com/kill74/SPO2SQL/releases), unzip it, and run
+`SPO2SQL.Console` (`SPO2SQL.Console.exe` on Windows) from that folder — the host
+needs the .NET 10 runtime (see Prerequisites). Configure it via
+`appsettings.json` next to the executable or `SPO2SQL_`-prefixed environment
+variables ([Configuration](#configuration)), then pre-flight with:
+
+```bash
+./SPO2SQL.Console --validate-only
+```
 
 ### Build and test
 
@@ -322,8 +366,9 @@ export SPO2SQL_TEST_SQL_CONNECTION="Server=localhost,1433;Database=master;User I
 dotnet test tests/SPO2SQL.IntegrationTests
 ```
 
-Without that variable the integration tests return early, keeping the default loop
-hermetic. Each run creates and drops a throwaway database.
+Without that variable the integration tests fail loudly rather than passing
+without running — set it (e.g. to a Docker SQL Server) to run them. Each run
+creates and drops a throwaway database.
 
 ---
 

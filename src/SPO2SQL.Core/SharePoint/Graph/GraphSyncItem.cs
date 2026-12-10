@@ -199,12 +199,13 @@ internal static class GraphFieldConverter
         // sets it); the sync pipeline only consumes LookupId, so that is all
         // the converter needs to populate.
         _ = lookupValue;
-        return new FieldLookupValue
+        if (!int.TryParse(lookupId, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedId))
         {
-            LookupId = int.TryParse(lookupId, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedId)
-                ? parsedId
-                : 0
-        };
+            throw new InvalidOperationException(
+                $"Graph lookup field has a non-integer id '{lookupId}'.");
+        }
+
+        return new FieldLookupValue { LookupId = parsedId };
     }
 
     private static JsonElement GetRequiredProperty(JsonElement obj, string name) =>
