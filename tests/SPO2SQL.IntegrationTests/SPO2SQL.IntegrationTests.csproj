@@ -20,6 +20,8 @@
     </PackageReference>
     <PackageReference Include="FluentAssertions" Version="6.12.0" />
     <PackageReference Include="Microsoft.Data.SqlClient" Version="8.0.0" />
+    <!-- Pinned above SqlClient 8.0.0's transitive 10.0.15 floor: 10.0.16 is the patched release for GHSA-jhxf-6qff-p2jg (CVE-2026-128145). -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
   </ItemGroup>
 
   <ItemGroup>
