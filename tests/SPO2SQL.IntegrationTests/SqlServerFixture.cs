@@ -6,7 +6,8 @@ namespace SPO2SQL.IntegrationTests;
 /// <summary>
 /// Provides an isolated, throwaway SQL Server database for integration tests.
 /// The server is configured through <c>SPO2SQL_TEST_SQL_CONNECTION</c>; when it is
-/// not set the tests return early so the default unit-test loop stays hermetic.
+/// not set the tests fail loudly (see <see cref="SkipIfUnavailable"/>) rather
+/// than passing without executing any assertions.
 /// </summary>
 public sealed class SqlServerFixture : IAsyncLifetime
 {
@@ -18,6 +19,21 @@ public sealed class SqlServerFixture : IAsyncLifetime
     public string? ConnectionString { get; private set; }
 
     public bool IsAvailable => ConnectionString != null;
+
+    /// <summary>
+    /// Fails loudly (never passes silently) when no SQL Server is configured,
+    /// so a missing/misnamed environment variable in CI cannot turn the whole
+    /// integration suite into green no-ops. xUnit v2 has no usable
+    /// skip-from-test-body API, so this is an assertion failure by design;
+    /// set <see cref="ConnectionVariable"/> to run the suite for real.
+    /// </summary>
+    public void SkipIfUnavailable()
+    {
+        Assert.True(
+            IsAvailable,
+            $"SQL integration tests require {ConnectionVariable} to be set " +
+            "(see docs/OPERATIONS.md). Refusing to pass without running any assertions.");
+    }
 
     public async Task InitializeAsync()
     {

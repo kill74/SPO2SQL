@@ -85,6 +85,9 @@ public static class CamlQueryBuilder
                 </Leq>
             </And>
         </Where>
+        <OrderBy>
+            <FieldRef Name='ID' Ascending='TRUE' />
+        </OrderBy>
     </Query>
 {viewFieldsXml}{rowLimitXml}</View>";
     }
@@ -103,7 +106,16 @@ public static class CamlQueryBuilder
 
         string viewFieldsXml = BuildViewFieldsXml(viewFields);
 
+        // OrderBy ID pins a unique, stable sort order for position-token
+        // paging; without it, concurrent edits between pages can skip or
+        // duplicate items (a skipped item in a full sync would be
+        // soft-deleted as if absent).
         return $@"<View>
+    <Query>
+        <OrderBy>
+            <FieldRef Name='ID' Ascending='TRUE' />
+        </OrderBy>
+    </Query>
 {viewFieldsXml}    <RowLimit>{rowLimit}</RowLimit>
 </View>";
     }

@@ -73,7 +73,8 @@ internal sealed class ListItemDataReader : IDataReader
         for (int i = 0; i < _fields.Length; i++)
         {
             object rawValue = item[_fields[i].Field];
-            _values[i + 2] = CoerceValue(SQLInteraction.ConvertFieldValue(rawValue), _fieldTypes[i]);
+            _values[i + 2] = CoerceValue(
+                SQLInteraction.ConvertFieldValue(rawValue), _fieldTypes[i], _fields[i].Column);
         }
 
         return true;
@@ -200,7 +201,7 @@ internal sealed class ListItemDataReader : IDataReader
     /// can be converted safely; otherwise return it unchanged and let
     /// SqlBulkCopy/SQL surface the error, as before typed reporting.
     /// </summary>
-    private static object? CoerceValue(object? value, Type targetType)
+    private static object? CoerceValue(object? value, Type targetType, string columnName)
     {
         if (value is null or DBNull || targetType == typeof(object) || targetType.IsInstanceOfType(value))
         {
@@ -211,22 +212,59 @@ internal sealed class ListItemDataReader : IDataReader
         {
             if (targetType == typeof(string))
             {
-                return Convert.ToString(value, CultureInfo.InvariantCulture) ?? value;
+                // Never ToString() arbitrary objects/arrays into a text column:
+                // that stores type names ("System.String[]") instead of data.
+                // MultiChoice arrays are joined upstream in ConvertFieldValue.
+                return value is Array
+                    ? value
+                    : Convert.ToString(value, CultureInfo.InvariantCulture) ?? value;
             }
 
             if (targetType == typeof(Guid))
             {
-                return value is string text && Guid.TryParse(text, out Guid parsed) ? parsed : value;
+                if (value is string text && Guid.TryParse(text, out Guid parsed))
+                {
+                    return parsed;
+                }
+
+                throw new InvalidOperationException(
+                    $"Cannot convert value '{value}' to Guid for column '{columnName}'.");
             }
 
-            if (targetType.IsPrimitive || targetType == typeof(DateTime) || targetType == typeof(DateTimeOffset))
+            if (targetType == typeof(bool) && value is string boolText)
+            {
+                if (bool.TryParse(boolText, out bool parsedBool))
+                {
+                    return parsedBool;
+                }
+
+                if (boolText is "1")
+                {
+                    return true;
+                }
+
+                if (boolText is "0")
+                {
+                    return false;
+                }
+
+                throw new InvalidOperationException(
+                    $"Cannot convert value '{value}' to Boolean for column '{columnName}'.");
+            }
+
+            if (targetType.IsPrimitive || targetType == typeof(DateTime) ||
+                targetType == typeof(DateTimeOffset) || targetType == typeof(TimeSpan))
             {
                 return Convert.ChangeType(value, targetType, CultureInfo.InvariantCulture) ?? value;
             }
         }
         catch (Exception ex) when (ex is FormatException or InvalidCastException or OverflowException or NotSupportedException)
         {
-            return value;
+            // Fail loudly with column context instead of returning a value
+            // whose runtime type contradicts GetFieldType (which makes
+            // SqlBulkCopy throw a bare InvalidCastException instead).
+            throw new InvalidOperationException(
+                $"Cannot convert value '{value}' ({value?.GetType().Name}) to {targetType.Name} for column '{columnName}'.", ex);
         }
 
         return value;

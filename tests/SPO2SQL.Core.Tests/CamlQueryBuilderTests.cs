@@ -38,7 +38,9 @@ public class CamlQueryBuilderTests
         result.Should().Contain("<Geq>")
               .And.Contain("<Leq>")
               .And.Contain("<FieldRef Name='Created' />")
-              .And.Contain("<And>");
+              .And.Contain("<And>")
+              .And.Contain("<OrderBy>")
+              .And.Contain("<FieldRef Name='ID' Ascending='TRUE' />");
     }
 
     [Fact]
@@ -156,6 +158,8 @@ public class CamlQueryBuilderTests
         var result = CamlQueryBuilder.BuildAllItemsQuery(500, ["Title", "Amount"]);
 
         result.Should().Contain("<View>")
+              .And.Contain("<OrderBy>")
+              .And.Contain("<FieldRef Name='ID' Ascending='TRUE' />")
               .And.Contain("<ViewFields>")
               .And.Contain("<FieldRef Name='Title' />")
               .And.Contain("<RowLimit>500</RowLimit>");

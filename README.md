@@ -322,8 +322,9 @@ export SPO2SQL_TEST_SQL_CONNECTION="Server=localhost,1433;Database=master;User I
 dotnet test tests/SPO2SQL.IntegrationTests
 ```
 
-Without that variable the integration tests return early, keeping the default loop
-hermetic. Each run creates and drops a throwaway database.
+Without that variable the integration tests fail loudly rather than passing
+without running — set it (e.g. to a Docker SQL Server) to run them. Each run
+creates and drops a throwaway database.
 
 ---
 

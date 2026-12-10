@@ -11,12 +11,22 @@ internal sealed class Program
 {
     private static async Task<int> Main(string[] args)
     {
-        if (args.Any(a => string.Equals(a, "--setup-secrets", StringComparison.OrdinalIgnoreCase)))
+        if (HasFlag(args, "--setup-secrets"))
         {
             return CredentialSetup.Run();
         }
 
         args = NormalizeArgs(args);
+
+        if (!TryValidateSwitches(args, out string? switchError))
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"ERROR: {switchError}");
+            Console.WriteLine("Supported switches: --setup-secrets, --validate-only, " +
+                              "and --Section:Key=value configuration overrides.");
+            Console.ResetColor();
+            return SyncExitCode.ConfigurationFailure;
+        }
 
         try
         {
@@ -29,6 +39,17 @@ internal sealed class Program
             await host.RunAsync();
 
             return exitCode.Value;
+        }
+        catch (InvalidOperationException ex) when (
+            ex.Message.Contains("Failed to bind", StringComparison.OrdinalIgnoreCase) ||
+            ex.Message.Contains("Failed to convert", StringComparison.OrdinalIgnoreCase))
+        {
+            // Configuration binder conversion failures are configuration
+            // errors (exit 2), not generic host failures with stack traces.
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine($"Configuration validation failed: {ex.Message}");
+            Console.ResetColor();
+            return SyncExitCode.ConfigurationFailure;
         }
         catch (OptionsValidationException ex)
         {
@@ -54,10 +75,55 @@ internal sealed class Program
     // --validate-only is sugar for the Application:ValidateOnly option, which
     // the configuration binder can then read like any other setting.
     private static string[] NormalizeArgs(string[] args) => args
-        .Select(a => string.Equals(a, "--validate-only", StringComparison.OrdinalIgnoreCase)
-            ? "--Application:ValidateOnly=true"
-            : a)
+        .Select(a =>
+        {
+            if (string.Equals(a, "--validate-only", StringComparison.OrdinalIgnoreCase))
+            {
+                return "--Application:ValidateOnly=true";
+            }
+
+            if (a.StartsWith("--validate-only=", StringComparison.OrdinalIgnoreCase))
+            {
+                return a.EndsWith("=false", StringComparison.OrdinalIgnoreCase)
+                    ? "--Application:ValidateOnly=false"
+                    : "--Application:ValidateOnly=true";
+            }
+
+            return a;
+        })
         .ToArray();
+
+    private static bool HasFlag(string[] args, string name) => args.Any(a =>
+        string.Equals(a, name, StringComparison.OrdinalIgnoreCase) ||
+        (a.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase) &&
+         !a.EndsWith("=false", StringComparison.OrdinalIgnoreCase)));
+
+    // Fail closed on unknown switches instead of letting the permissive
+    // command-line configuration provider silently absorb them as inert keys
+    // (e.g. a mistyped --validate-only must never fall through to a real sync).
+    private static bool TryValidateSwitches(string[] args, out string? error)
+    {
+        foreach (string arg in args)
+        {
+            if (!arg.StartsWith("--", StringComparison.Ordinal) || arg.Length <= 2)
+            {
+                continue;
+            }
+
+            string namePart = arg[2..];
+            int equals = namePart.IndexOf('=');
+            string key = equals >= 0 ? namePart[..equals] : namePart;
+
+            if (!key.Contains(':'))
+            {
+                error = $"Unknown switch '--{key}'.";
+                return false;
+            }
+        }
+
+        error = null;
+        return true;
+    }
 
     private static HostApplicationBuilder CreateBuilder(string[] args)
     {
@@ -65,9 +131,21 @@ internal sealed class Program
         // CreateApplicationBuilder; layer the remaining sources on top so
         // precedence matches the documented order: JSON < user secrets <
         // environment < SPO2SQL_-prefixed environment < command line.
-        var builder = Host.CreateApplicationBuilder(args);
+        // Anchor the content root to the application directory so launching
+        // by absolute path from any working directory loads the shipped
+        // appsettings.json (an explicit --contentroot argument still wins).
+        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            Args = args,
+            ContentRootPath = AppContext.BaseDirectory
+        });
 
-        builder.Configuration.AddUserSecrets<Program>(optional: true);
+        // User secrets are a development convenience only; never let a stale
+        // per-user secrets file supply Production settings.
+        if (builder.Environment.IsDevelopment())
+        {
+            builder.Configuration.AddUserSecrets<Program>(optional: true);
+        }
         builder.Configuration.AddEnvironmentVariables();
         builder.Configuration.AddEnvironmentVariables(prefix: "SPO2SQL_");
         builder.Configuration.AddCommandLine(args);
@@ -133,7 +211,9 @@ internal sealed class Program
 
     private static void ConfigureTelemetry(HostApplicationBuilder builder)
     {
-        if (!builder.Configuration.GetValue<bool>("Application:EnableMetrics", true))
+        bool enableMetrics = builder.Configuration.GetValue<bool>("Application:EnableMetrics", true);
+        bool enableTracing = builder.Configuration.GetValue<bool>("Application:EnableTracing", true);
+        if (!enableMetrics && !enableTracing)
         {
             return;
         }
@@ -149,7 +229,9 @@ internal sealed class Program
 
         var telemetry = builder.Services.AddOpenTelemetry();
 
-        telemetry.WithMetrics(metrics =>
+        if (enableMetrics)
+        {
+            telemetry.WithMetrics(metrics =>
         {
             metrics.AddMeter(SyncMetrics.MeterName);
 
@@ -163,7 +245,11 @@ internal sealed class Program
             }
         });
 
-        telemetry.WithTracing(tracing =>
+        }
+
+        if (enableTracing)
+        {
+            telemetry.WithTracing(tracing =>
         {
             tracing.AddSource(SyncTracing.SourceName);
 
@@ -176,5 +262,6 @@ internal sealed class Program
                 tracing.AddConsoleExporter();
             }
         });
+        }
     }
 }

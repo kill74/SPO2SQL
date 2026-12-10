@@ -22,7 +22,9 @@ public static class Logger
     public static int VerboseLevel
     {
         get => Volatile.Read(ref _verboseLevel);
-        set => Volatile.Write(ref _verboseLevel, value);
+        // Clamp to the documented 1-3 range: 0 or negative would silently
+        // suppress even error logging.
+        set => Volatile.Write(ref _verboseLevel, value is >= 1 and <= 3 ? value : 2);
     }
 
     /// <summary>

@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using SPO2SQL.Logging;
 
 namespace SPO2SQL.Security;
 
@@ -13,7 +14,13 @@ namespace SPO2SQL.Security;
 /// </summary>
 public class DpapiCredentialProvider : ICredentialProvider
 {
-    private sealed record StoredCredentials(string Username, string Password, string SqlConnectionString);
+    private sealed record StoredCredentials(string Username, string Password, string SqlConnectionString)
+    {
+        // Records synthesize a ToString that prints every member; never let
+        // stored secrets reach logs or debugger displays through it.
+        public override string ToString() =>
+            "StoredCredentials { Username = ***, Password = ***, SqlConnectionString = *** }";
+    }
 
     private static string FilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -31,15 +38,26 @@ public class DpapiCredentialProvider : ICredentialProvider
         {
             byte[] encrypted = File.ReadAllBytes(FilePath);
             byte[] decrypted = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
-            string plaintext = Encoding.UTF8.GetString(decrypted);
+            string plaintext;
+            try
+            {
+                plaintext = Encoding.UTF8.GetString(decrypted);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(decrypted);
+            }
 
             var credentials = JsonSerializer.Deserialize<StoredCredentials>(plaintext);
             return credentials is { Username.Length: > 0, Password.Length: > 0 }
                 ? (credentials.Username, credentials.Password, credentials.SqlConnectionString ?? string.Empty)
                 : null;
         }
-        catch
+        catch (Exception ex)
         {
+            // Never fail the provider chain on a corrupt store, but make the
+            // fallback visible instead of silently using other credentials.
+            Logger.LogDebug($"DPAPI credential store could not be read ({ex.Message}); ignoring it.");
             return null;
         }
     }
@@ -63,7 +81,15 @@ public class DpapiCredentialProvider : ICredentialProvider
         string plaintext = JsonSerializer.Serialize(
             new StoredCredentials(username, password, connectionString));
         byte[] data = Encoding.UTF8.GetBytes(plaintext);
-        byte[] encrypted = ProtectedData.Protect(data, null, DataProtectionScope.CurrentUser);
+        byte[] encrypted;
+        try
+        {
+            encrypted = ProtectedData.Protect(data, null, DataProtectionScope.CurrentUser);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(data);
+        }
 
         File.WriteAllBytes(FilePath, encrypted);
         RestrictToCurrentUser(FilePath);

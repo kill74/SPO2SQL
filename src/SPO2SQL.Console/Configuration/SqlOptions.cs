@@ -36,4 +36,14 @@ public record SqlOptions
     /// </summary>
     [Range(0, 3650, ErrorMessage = "Soft-delete retention must be between 0 and 3650 days")]
     public int SoftDeleteRetentionDays { get; init; }
+
+    /// <summary>
+    /// Allow a full sync that read 0 items to soft-delete every active row in
+    /// the target. Default false: an empty read on a non-empty target aborts
+    /// the apply instead (protects against truncated reads).
+    /// </summary>
+    public bool AllowEmptyFullSync { get; init; }
+
+    public override string ToString() =>
+        $"SqlOptions {{ ConnectionString = ***, CommandTimeoutSeconds = {CommandTimeoutSeconds}, BatchSize = {BatchSize} }}";
 }

@@ -114,6 +114,43 @@ public class RetryPolicyTests
     }
 
     [Fact]
+    public void IsTransientError_WithRetryExhausted_ReturnsFalse()
+    {
+        // Already-retried failures must not be retried again by outer layers.
+        var ex = new RetryExhaustedException("failed after attempts", new TimeoutException());
+        RetryPolicy.IsTransientError(ex).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(System.Net.WebExceptionStatus.ConnectFailure)]
+    [InlineData(System.Net.WebExceptionStatus.NameResolutionFailure)]
+    [InlineData(System.Net.WebExceptionStatus.ReceiveFailure)]
+    [InlineData(System.Net.WebExceptionStatus.Timeout)]
+    public void IsTransientError_WithNoResponseWebException_ReturnsTrue(System.Net.WebExceptionStatus status)
+    {
+        var ex = new System.Net.WebException("network down", status);
+
+        RetryPolicy.IsTransientError(ex).Should().BeTrue();
+    }
+
+    [Fact]
+    public void IsTransientError_WithSocketInnerHttpException_ReturnsTrue()
+    {
+        var ex = new HttpRequestException(
+            "dns failed", new System.Net.Sockets.SocketException());
+
+        RetryPolicy.IsTransientError(ex).Should().BeTrue();
+    }
+
+    [Fact]
+    public void IsTransientError_WithTaskCanceledWrappingTimeout_ReturnsTrue()
+    {
+        var ex = new TaskCanceledException("timed out", new TimeoutException());
+
+        RetryPolicy.IsTransientError(ex).Should().BeTrue();
+    }
+
+    [Fact]
     public void IsTransientError_WithTimeoutException_ReturnsTrue()
     {
         var result = RetryPolicy.IsTransientError(new TimeoutException());

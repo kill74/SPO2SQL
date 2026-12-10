@@ -118,10 +118,7 @@ ORDER BY [{SyncColumns.SourceItemId}], [{SyncColumns.Snapshot}]";
     [Fact]
     public async Task CreateTable_AddsTechnicalColumnsAndSourceIndex()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -165,10 +162,7 @@ WHERE object_id = OBJECT_ID(@table) AND name = @index";
     [Fact]
     public async Task Retention_AndSyncRunHistory_Work()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -199,20 +193,27 @@ WHERE object_id = OBJECT_ID(@table) AND name = @index";
         command.CommandText = @"
 SELECT [Status], [ItemsUpdated], [DurationMs] FROM [SyncRuns] WHERE [RunId] = @runId";
         command.Parameters.AddWithValue("@runId", runId);
-        await using SqlDataReader reader = await command.ExecuteReaderAsync();
-        reader.Read().Should().BeTrue();
-        reader.GetString(0).Should().Be("Completed");
-        reader.GetInt32(1).Should().Be(1);
-        reader.GetInt64(2).Should().Be(2000);
+        await using (SqlDataReader reader = await command.ExecuteReaderAsync())
+        {
+            reader.Read().Should().BeTrue();
+            reader.GetString(0).Should().Be("Completed");
+            reader.GetInt32(1).Should().Be(1);
+            reader.GetInt64(2).Should().Be(2000);
+        }
+
+        // The same retention window purges history rows.
+        await store.DeleteExpiredSoftDeletedAsync(30, T2.AddDays(31), CancellationToken.None);
+        await using SqlCommand purgeCheck = connection.CreateCommand();
+        purgeCheck.CommandText = "SELECT COUNT(*) FROM [SyncRuns] WHERE [RunId] = @runId";
+        purgeCheck.Parameters.AddWithValue("@runId", runId);
+        Convert.ToInt32(await purgeCheck.ExecuteScalarAsync(), System.Globalization.CultureInfo.InvariantCulture)
+            .Should().Be(0);
     }
 
     [Fact]
     public async Task FullSync_InsertsItemsAndAdvancesCheckpoint()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -230,10 +231,7 @@ SELECT [Status], [ItemsUpdated], [DurationMs] FROM [SyncRuns] WHERE [RunId] = @r
     [Fact]
     public async Task IncrementalRuns_KeepEarlierUpdates_AndNeverDuplicate()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -254,10 +252,7 @@ SELECT [Status], [ItemsUpdated], [DurationMs] FROM [SyncRuns] WHERE [RunId] = @r
     [Fact]
     public async Task FullSync_SoftDeletesItemsMissingFromSource()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -277,10 +272,7 @@ SELECT [Status], [ItemsUpdated], [DurationMs] FROM [SyncRuns] WHERE [RunId] = @r
     [Fact]
     public async Task IncrementalRun_DoesNotSoftDeleteMissingItems()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -298,10 +290,7 @@ SELECT [Status], [ItemsUpdated], [DurationMs] FROM [SyncRuns] WHERE [RunId] = @r
     [Fact]
     public async Task ReapplyingSameBatch_IsIdempotent()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -318,10 +307,7 @@ SELECT [Status], [ItemsUpdated], [DurationMs] FROM [SyncRuns] WHERE [RunId] = @r
     [Fact]
     public async Task FailedApply_RollsBackRowsAndCheckpoint()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -362,10 +348,7 @@ SELECT [Status], [ItemsUpdated], [DurationMs] FROM [SyncRuns] WHERE [RunId] = @r
     [Fact]
     public async Task SyncLock_BlocksAConcurrentStore_AndIsReleasedOnDispose()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         const string table = "T_Lock";
 
@@ -394,10 +377,7 @@ SELECT [Status], [ItemsUpdated], [DurationMs] FROM [SyncRuns] WHERE [RunId] = @r
     [Fact]
     public async Task AddMissingColumns_IsAdditive_AndBackfillsSourceItemIdFromLegacyId()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -428,10 +408,7 @@ INSERT INTO [{table}] ([Snapshot], [ID], [Title]) VALUES (@snapshot, 7, N'legacy
     [Fact]
     public async Task TableStateAndSchemaCache_ReportCheckpoint_AndSkipRecheck()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -471,10 +448,7 @@ INSERT INTO [{table}] ([Snapshot], [ID], [Title]) VALUES (@snapshot, 7, N'legacy
     [Fact]
     public async Task PagedApply_StagesEveryPage_AndAdvancesCheckpoint()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -501,10 +475,7 @@ INSERT INTO [{table}] ([Snapshot], [ID], [Title]) VALUES (@snapshot, 7, N'legacy
     [Fact]
     public async Task PagedApply_WhenStreamFails_RollsBackRowsAndCheckpoint()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -527,12 +498,143 @@ INSERT INTO [{table}] ([Snapshot], [ID], [Title]) VALUES (@snapshot, 7, N'legacy
     }
 
     [Fact]
+    public async Task SyncLock_ReleaseAllowsAnotherConnectionToSync()
+    {
+        _fixture.SkipIfUnavailable();
+
+        const string table = "T_LockRelease";
+
+        await using var firstConnection = new SqlConnection(_fixture.ConnectionString);
+        await firstConnection.OpenAsync();
+        var first = new SqlSyncStore(firstConnection, table, commandTimeoutSeconds: 60);
+        await first.AcquireSyncLockAsync(CancellationToken.None);
+
+        await using var secondConnection = new SqlConnection(_fixture.ConnectionString);
+        await secondConnection.OpenAsync();
+        var second = new SqlSyncStore(secondConnection, table, commandTimeoutSeconds: 60);
+
+        Func<Task> blocked = () => second.AcquireSyncLockAsync(CancellationToken.None);
+        await blocked.Should().ThrowAsync<InvalidOperationException>();
+
+        await first.ReleaseSyncLockAsync(CancellationToken.None);
+        await second.AcquireSyncLockAsync(CancellationToken.None);
+        await second.ReleaseSyncLockAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task PagedApply_DuplicateIds_LastStagedRowWins()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_PagedDupes";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        ApplyResult result = await store.ApplyPagedAsync(
+            Request(T1, T1) with { FullSync = true },
+            PageStream(
+                [Item(1, "first", 10m)],
+                [Item(1, "second", 11m), Item(2, "two", 20m)]),
+            CancellationToken.None);
+
+        result.Inserted.Should().Be(2);
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().HaveCount(2);
+        rows[0].Title.Should().Be("second");
+        rows[0].Amount.Should().Be(11m);
+    }
+
+    [Fact]
+    public async Task EmptyFullSync_RefusesToWipeTarget_UnlessAllowed()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_EmptyGuard";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        await ApplyAsync(store, Request(T1, T1, Item(1, "one", 10m), Item(2, "two", 20m)) with { FullSync = true });
+
+        Func<Task> act = () => ApplyAsync(store, Request(T2, T2) with { FullSync = true });
+        await act.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*read 0 items*");
+
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().HaveCount(2);
+        rows.Should().AllSatisfy(row => row.IsDeleted.Should().BeFalse());
+        (await GetCheckpointAsync(connection, table)).Should().Be(T1);
+
+        await ApplyAsync(store, Request(T3, T3) with { FullSync = true, AllowEmptyFullSync = true });
+        rows = await GetRowsAsync(connection, table);
+        rows.Should().AllSatisfy(row => row.IsDeleted.Should().BeTrue());
+    }
+
+    [Fact]
+    public async Task AddMissingColumns_BackfillsWhenSourceItemIdColumnAlreadyExists()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_BackfillExisting";
+
+        await using (SqlCommand create = connection.CreateCommand())
+        {
+            create.CommandText = $@"
+CREATE TABLE [{table}] ([Snapshot] datetime2 NULL, [SourceItemId] int NULL, [ID] int NULL, [Title] nvarchar(100) NULL);
+INSERT INTO [{table}] ([Snapshot], [SourceItemId], [ID], [Title]) VALUES (@snapshot, NULL, 7, N'legacy');";
+            create.Parameters.AddWithValue("@snapshot", T1);
+            await create.ExecuteNonQueryAsync();
+        }
+
+        var store = new SqlSyncStore(connection, table, commandTimeoutSeconds: 60);
+        await store.AcquireSyncLockAsync(CancellationToken.None);
+        await store.EnsureMetadataTableAsync(CancellationToken.None);
+        await store.AddMissingColumnsAsync(Columns, CancellationToken.None);
+
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().ContainSingle();
+        rows[0].SourceItemId.Should().Be(7);
+    }
+
+    [Fact]
+    public async Task AddMissingColumns_DuplicateIds_FallsBackToNonUniqueIndex()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_DupIndex";
+
+        await using (SqlCommand create = connection.CreateCommand())
+        {
+            create.CommandText = $@"
+CREATE TABLE [{table}] ([Snapshot] datetime2 NULL, [SourceItemId] int NULL, [IsDeleted] bit NULL, [DeletedUtc] datetime2 NULL, [SyncRunId] uniqueidentifier NULL, [Title] nvarchar(100) NULL, [Amount] decimal(18,2) NULL);
+INSERT INTO [{table}] ([SourceItemId], [Title]) VALUES (1, N'a'), (1, N'b');";
+            await create.ExecuteNonQueryAsync();
+        }
+
+        var store = new SqlSyncStore(connection, table, commandTimeoutSeconds: 60);
+        await store.AcquireSyncLockAsync(CancellationToken.None);
+        await store.EnsureMetadataTableAsync(CancellationToken.None);
+        await store.AddMissingColumnsAsync(Columns, CancellationToken.None);
+
+        await using SqlCommand indexCommand = connection.CreateCommand();
+        indexCommand.CommandText = @"
+SELECT is_unique FROM sys.indexes
+WHERE object_id = OBJECT_ID(@table) AND name = @index";
+        indexCommand.Parameters.AddWithValue("@table", $"[{table}]");
+        indexCommand.Parameters.AddWithValue("@index", $"IX_{table}_SourceItemId");
+        Convert.ToInt32(await indexCommand.ExecuteScalarAsync(), System.Globalization.CultureInfo.InvariantCulture)
+            .Should().Be(0);
+    }
+
+    [Fact]
     public async Task LargeBatch_AppliesThroughStagingIndex_AndReportsCounts()
     {
-        if (!_fixture.IsAvailable)
-        {
-            return;
-        }
+        _fixture.SkipIfUnavailable();
 
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
