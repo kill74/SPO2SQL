@@ -49,7 +49,7 @@ jobs:
       - name: Bundle
         run: |
           cd publish/${{ matrix.rid }}
-          zip -r ../../spo2sql-${GITHUB_REF_NAME}-${{ matrix.rid }}.zip . -x '*.pdb'
+          zip -r ../../spo2sql-${{ matrix.rid }}.zip . -x '*.pdb'
 
       - name: Upload bundle
         uses: actions/upload-artifact@v4

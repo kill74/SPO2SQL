@@ -12,7 +12,9 @@ on:
 jobs:
   analyze:
     name: Analyze
-    runs-on: windows-latest
+    # Ubuntu: the windows-latest job sat queued with no runner for 35+ minutes
+    # (and historically produced multi-thousand-hour stuck runs).
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       actions: read
