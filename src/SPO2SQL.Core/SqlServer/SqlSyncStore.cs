@@ -32,6 +32,13 @@ internal sealed record ApplyRequest
 
     /// <summary>When true, rows no longer present at the source are soft-deleted.</summary>
     public bool FullSync { get; init; }
+
+    /// <summary>
+    /// When false (default), a full sync that staged 0 items refuses to
+    /// soft-delete a non-empty target — guards against truncated reads.
+    /// Set true only when the source list is genuinely empty.
+    /// </summary>
+    public bool AllowEmptyFullSync { get; init; }
 }
 
 internal sealed record ApplyResult(int Updated, int Inserted, int SoftDeleted);
@@ -74,6 +81,11 @@ internal sealed class SqlSyncStore
     private readonly string _tableName;
     private readonly int _commandTimeoutSeconds;
 
+    // Session-scoped applock state. Explicitly released on dispose paths:
+    // with connection pooling, Dispose() returns the physical session to the
+    // pool instead of ending it, so the lock would otherwise outlive the sync.
+    private bool _syncLockHeld;
+
     private SqlTransaction? _transaction;
     private bool _committed;
 
@@ -92,13 +104,15 @@ internal sealed class SqlSyncStore
     private string SafeTable => $"[{Escape(_tableName)}]";
 
     /// <summary>
-    /// Acquires a session-scoped exclusive lock for this table. It is released when
-    /// the underlying connection is disposed, preventing two processes from syncing
-    /// the same list concurrently.
+    /// Acquires a session-scoped exclusive lock for this table, preventing two
+    /// processes from syncing the same list concurrently. Release it with
+    /// <see cref="ReleaseSyncLockAsync"/> before disposing the connection:
+    /// with pooling, Dispose alone returns the physical session (and its lock)
+    /// to the pool instead of ending it.
     /// </summary>
     public async Task AcquireSyncLockAsync(CancellationToken cancellationToken)
     {
-        int result = await AcquireAppLockAsync($"SPO2SQL:Sync:{_tableName}", lockTimeoutMs: 0, cancellationToken)
+        int result = await AcquireAppLockAsync(SyncLockResource(), lockTimeoutMs: 0, cancellationToken)
             .ConfigureAwait(false);
 
         if (result < 0)
@@ -107,7 +121,50 @@ internal sealed class SqlSyncStore
                 $"Another synchronization is already running for table '{_tableName}' " +
                 $"(sp_getapplock returned {result.ToString(CultureInfo.InvariantCulture)}).");
         }
+
+        _syncLockHeld = true;
     }
+
+    public async Task ReleaseSyncLockAsync(CancellationToken cancellationToken)
+    {
+        if (!_syncLockHeld)
+        {
+            return;
+        }
+
+        await ReleaseAppLockAsync(SyncLockResource(), cancellationToken).ConfigureAwait(false);
+        _syncLockHeld = false;
+    }
+
+    /// <summary>
+    /// Reopens a broken/closed connection, reacquires the sync lock on the new
+    /// session, and re-ensures metadata. Called before each apply retry attempt
+    /// so transient network faults that killed the physical session do not
+    /// defeat the retry (and the retry never runs unlocked on a new session).
+    /// </summary>
+    public async Task EnsureConnectionForRetryAsync(CancellationToken cancellationToken)
+    {
+        if (_connection.State == ConnectionState.Open)
+        {
+            return;
+        }
+
+        try
+        {
+            _connection.Close();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError("[Retry] Closing broken connection failed", ex);
+        }
+
+        _syncLockHeld = false;
+        await _connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await AcquireSyncLockAsync(cancellationToken).ConfigureAwait(false);
+        await EnsureMetadataTableAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private string SyncLockResource() => $"SPO2SQL:Sync:{_tableName}";
 
     public async Task EnsureMetadataTableAsync(CancellationToken cancellationToken)
     {
@@ -169,7 +226,14 @@ END";
         }
         finally
         {
-            await ReleaseAppLockAsync(SchemaLockResource, CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                await ReleaseAppLockAsync(SchemaLockResource, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("[EnsureMetadata] Failed to release schema lock", ex);
+            }
         }
     }
 
@@ -293,6 +357,7 @@ SELECT CASE WHEN OBJECT_ID(@TableName, N'U') IS NULL THEN 0 ELSE 1 END,
         }
 
         HashSet<string> existing = await GetExistingColumnsAsync(cancellationToken).ConfigureAwait(false);
+        bool hadLegacyIdColumn = existing.Contains("ID");
 
         bool addedSourceItemId = false;
         int added = 0;
@@ -314,7 +379,10 @@ SELECT CASE WHEN OBJECT_ID(@TableName, N'U') IS NULL THEN 0 ELSE 1 END,
             addedSourceItemId |= string.Equals(column.Name, SyncColumns.SourceItemId, StringComparison.OrdinalIgnoreCase);
         }
 
-        if (addedSourceItemId)
+        // Idempotent: also runs when SourceItemId already existed but a prior
+        // run was interrupted before backfilling legacy rows (they would
+        // otherwise keep NULL ids and become permanent orphans).
+        if (addedSourceItemId || hadLegacyIdColumn)
         {
             await BackfillSourceItemIdAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -393,7 +461,20 @@ SELECT CASE WHEN OBJECT_ID(@TableName, N'U') IS NULL THEN 0 ELSE 1 END,
         {
             await CreateStagingAsync(cancellationToken).ConfigureAwait(false);
             int totalItems = await bulkCopyAllAsync(cancellationToken).ConfigureAwait(false);
+            await DedupeStagingAsync(cancellationToken).ConfigureAwait(false);
             await CreateStagingIndexAsync(totalItems, cancellationToken).ConfigureAwait(false);
+
+            if (request.FullSync && totalItems == 0 && !request.AllowEmptyFullSync)
+            {
+                int activeRows = await CountActiveRowsAsync(cancellationToken).ConfigureAwait(false);
+                if (activeRows > 0)
+                {
+                    throw new InvalidOperationException(
+                        $"Full sync for '{_tableName}' read 0 items but the target has {activeRows} active row(s); " +
+                        "refusing to soft-delete everything. If the source list is genuinely empty, " +
+                        "set Sql:AllowEmptyFullSync=true and re-run.");
+                }
+            }
 
             (int updated, int inserted) = await ApplyUpsertAsync(request, cancellationToken).ConfigureAwait(false);
             int softDeleted = request.FullSync
@@ -426,7 +507,15 @@ SELECT CASE WHEN OBJECT_ID(@TableName, N'U') IS NULL THEN 0 ELSE 1 END,
         }
         finally
         {
-            _transaction.Dispose();
+            try
+            {
+                _transaction?.Dispose();
+            }
+            catch (Exception disposeException)
+            {
+                Logger.LogError("[Apply] Failed to dispose transaction", disposeException);
+            }
+
             _transaction = null;
         }
     }
@@ -434,7 +523,9 @@ SELECT CASE WHEN OBJECT_ID(@TableName, N'U') IS NULL THEN 0 ELSE 1 END,
     private async Task CreateStagingAsync(CancellationToken cancellationToken)
     {
         await using SqlCommand command = CreateCommand(_transaction);
-        command.CommandText = $"DROP TABLE IF EXISTS #staging; SELECT TOP (0) * INTO #staging FROM {SafeTable};";
+        // __seq gives bulk-copied rows a deterministic staging order for
+        // de-duplication (last staged row per SourceItemId wins).
+        command.CommandText = $"DROP TABLE IF EXISTS #staging; SELECT TOP (0) * INTO #staging FROM {SafeTable}; ALTER TABLE #staging ADD [__seq] bigint IDENTITY(1,1) NOT NULL;";
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -463,6 +554,35 @@ SELECT CASE WHEN OBJECT_ID(@TableName, N'U') IS NULL THEN 0 ELSE 1 END,
 
         using var reader = new ListItemDataReader(items, request.Fields, request.Snapshot, request.Columns);
         await bulkCopy.WriteToServerAsync(reader, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Collapses duplicate SourceItemIds in staging (possible when paging
+    /// races concurrent source changes), keeping the last staged row. Without
+    /// this, new IDs could collide on the target's filtered unique index and
+    /// roll back the whole apply.
+    /// </summary>
+    private async Task DedupeStagingAsync(CancellationToken cancellationToken)
+    {
+        await using SqlCommand command = CreateCommand(_transaction);
+        command.CommandText = @"
+DELETE s FROM #staging s
+WHERE s.[SourceItemId] IS NOT NULL
+  AND EXISTS (
+      SELECT 1 FROM #staging o
+      WHERE o.[SourceItemId] = s.[SourceItemId] AND o.[__seq] > s.[__seq])";
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<int> CountActiveRowsAsync(CancellationToken cancellationToken)
+    {
+        await using SqlCommand command = CreateCommand(_transaction);
+        command.CommandText = $@"
+SELECT COUNT(*) FROM {SafeTable}
+WHERE ISNULL([{SyncColumns.IsDeleted}], 0) = 0 AND [{SyncColumns.SourceItemId}] IS NOT NULL";
+        return Convert.ToInt32(
+            await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
+            CultureInfo.InvariantCulture);
     }
 
     private async Task CreateStagingIndexAsync(int itemCount, CancellationToken cancellationToken)
@@ -617,21 +737,44 @@ VALUES
             return 0;
         }
 
-        await using SqlCommand command = CreateCommand();
-        command.CommandText = $@"
-DELETE FROM {SafeTable}
-WHERE [{SyncColumns.IsDeleted}] = 1
-  AND [{SyncColumns.DeletedUtc}] IS NOT NULL
-  AND [{SyncColumns.DeletedUtc}] < @cutoff";
-        command.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = utcNow.AddDays(-retentionDays);
+        DateTime cutoff = utcNow.AddDays(-retentionDays);
+        int totalDeleted = 0;
 
-        int deleted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        if (deleted > 0)
+        // Batched deletes: one unbounded DELETE would take escalating locks and
+        // roll back entirely on timeout, re-doing all work next run. Legacy
+        // rows soft-deleted before DeletedUtc existed fall back to Snapshot.
+        while (true)
         {
-            Logger.LogInformation($"[Retention] Hard-deleted {deleted} expired soft-deleted row(s) from {_tableName}.");
+            await using SqlCommand command = CreateCommand();
+            command.CommandText = $@"
+DELETE TOP (500) FROM {SafeTable}
+WHERE [{SyncColumns.IsDeleted}] = 1
+  AND (([{SyncColumns.DeletedUtc}] IS NOT NULL AND [{SyncColumns.DeletedUtc}] < @cutoff)
+       OR ([{SyncColumns.DeletedUtc}] IS NULL AND [{SyncColumns.Snapshot}] IS NOT NULL AND [{SyncColumns.Snapshot}] < @cutoff))";
+            command.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = cutoff;
+
+            int deleted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            totalDeleted += deleted;
+            if (deleted < 500)
+            {
+                break;
+            }
         }
 
-        return deleted;
+        if (totalDeleted > 0)
+        {
+            Logger.LogInformation($"[Retention] Hard-deleted {totalDeleted} expired soft-deleted row(s) from {_tableName}.");
+        }
+
+        // The same retention window bounds the append-only history table.
+        await using (SqlCommand purge = CreateCommand())
+        {
+            purge.CommandText = "DELETE FROM [SyncRuns] WHERE [StartedUtc] < @cutoff";
+            purge.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = cutoff;
+            await purge.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return totalDeleted;
     }
 
     private static void AddRunParameters(SqlCommand command, ApplyRequest request)
@@ -678,18 +821,54 @@ END";
             indexName = indexName[..128];
         }
 
-        await using SqlCommand command = CreateCommand();
-        command.CommandText = $@"
-IF NOT EXISTS (
-    SELECT 1 FROM sys.indexes
-    WHERE object_id = OBJECT_ID(@tableName) AND name = @indexName)
-BEGIN
-    CREATE UNIQUE INDEX [{Escape(indexName)}] ON {SafeTable} ([{SyncColumns.SourceItemId}])
-    WHERE [{SyncColumns.SourceItemId}] IS NOT NULL;
-END";
-        command.Parameters.Add("@tableName", SqlDbType.NVarChar, 255).Value = SafeTable;
-        command.Parameters.Add("@indexName", SqlDbType.NVarChar, 128).Value = indexName;
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        // Inspect any existing index of this name: a pre-existing non-unique
+        // index (older builds) is left untouched with a loud warning rather
+        // than silently suppressing duplicate protection.
+        await using (SqlCommand check = CreateCommand())
+        {
+            check.CommandText = @"
+SELECT is_unique FROM sys.indexes
+WHERE object_id = OBJECT_ID(@tableName) AND name = @indexName";
+            check.Parameters.Add("@tableName", SqlDbType.NVarChar, 255).Value = SafeTable;
+            check.Parameters.Add("@indexName", SqlDbType.NVarChar, 128).Value = indexName;
+            object? existing = await check.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            if (existing != null)
+            {
+                if (Convert.ToInt32(existing, CultureInfo.InvariantCulture) == 0)
+                {
+                    Logger.LogWarning(
+                        $"[EnsureIndex] Index '{indexName}' on {_tableName} exists but is non-unique; " +
+                        "leaving it as-is. Run deployment/sql/unique-sourceitemid-index.sql to migrate.");
+                }
+
+                return;
+            }
+        }
+
+        try
+        {
+            await using SqlCommand createUnique = CreateCommand();
+            createUnique.CommandText =
+                $"CREATE UNIQUE INDEX [{Escape(indexName)}] ON {SafeTable} ([{SyncColumns.SourceItemId}]) " +
+                $"WHERE [{SyncColumns.SourceItemId}] IS NOT NULL;";
+            await createUnique.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqlException ex) when (ex.Number is 1505 or 2601 or 2627)
+        {
+            // Legacy table with duplicate SourceItemIds: fall back to a
+            // non-unique index so syncs can proceed, and point at the
+            // migration script that deduplicates and upgrades it.
+            Logger.LogError(
+                $"[EnsureIndex] Cannot create unique index '{indexName}' on {_tableName} because duplicate " +
+                $"SourceItemId values exist ({ex.Message}). Falling back to a non-unique index; run " +
+                "deployment/sql/unique-sourceitemid-index.sql to deduplicate and migrate.", ex);
+
+            await using SqlCommand createPlain = CreateCommand();
+            createPlain.CommandText =
+                $"CREATE INDEX [{Escape(indexName)}] ON {SafeTable} ([{SyncColumns.SourceItemId}]) " +
+                $"WHERE [{SyncColumns.SourceItemId}] IS NOT NULL;";
+            await createPlain.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private async Task<int> AcquireAppLockAsync(string resource, int lockTimeoutMs, CancellationToken cancellationToken)

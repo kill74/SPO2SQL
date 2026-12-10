@@ -144,6 +144,32 @@ public class ListItemDataReaderTests
         reader.GetValue(3).Should().Be(42);
     }
 
+    private static readonly string[] ChoicesAB = ["a", "b"];
+
+    [Fact]
+    public void ConvertFieldValue_WithStringArray_JoinsChoices()
+    {
+        SQLInteraction.ConvertFieldValue(ChoicesAB).Should().Be("a; b");
+        SQLInteraction.ConvertFieldValue(Array.Empty<string>()).Should().Be(DBNull.Value);
+    }
+
+    private static readonly SqlColumn[] OwnerIntColumns = [new("Owner", "[int]")];
+
+    [Fact]
+    public void Read_WithUnconvertibleValue_ThrowsWithColumnName()
+    {
+        var item = new FakeSyncItem(7, new Dictionary<string, object> { ["OwnerId"] = "not-a-number" });
+        using var reader = new ListItemDataReader(
+            [item],
+            [("Owner", "OwnerId")],
+            Snapshot,
+            OwnerIntColumns);
+
+        var act = () => reader.Read();
+
+        act.Should().Throw<InvalidOperationException>().WithMessage("*Owner*");
+    }
+
     [Fact]
     public void ConvertFieldValue_ThroughSQLInteraction_IsShared()
     {
