@@ -7,6 +7,7 @@ on:
     branches: [ main, master ]
   schedule:
     - cron: '0 0 * * 0'
+  workflow_dispatch:
 
 jobs:
   analyze:
@@ -29,10 +30,14 @@ jobs:
           dotnet-version: '10.0.x'
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@v4
         with:
           languages: csharp
-          queries: security-and-quality
+          # Security suite only. The quality suite's diagnostics (e.g.
+          # CA1873 logging findings) duplicate the Roslyn analyzers already
+          # enforced locally with warnings-as-errors, and were failing this
+          # job on style findings rather than security issues.
+          queries: security
 
       - name: Build
         run: |
@@ -40,6 +45,6 @@ jobs:
           dotnet build --no-restore -warnaserror
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@v4
         with:
           category: "/language:csharp"
