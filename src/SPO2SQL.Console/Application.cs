@@ -14,6 +14,7 @@ public sealed class Application : BackgroundService
     private readonly IHostApplicationLifetime _lifetime;
     private readonly SyncExitCode _exitCode;
 
+    private volatile bool _completed;
     private readonly ApplicationOptions _appOptions;
     private readonly SharePointOptions _sharePointOptions;
     private readonly SqlOptions _sqlOptions;
@@ -61,6 +62,14 @@ public sealed class Application : BackgroundService
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
+        // If the host stops us before ExecuteAsync records success (e.g. the
+        // shutdown timeout fires during a long CSOM request), the process
+        // must not exit 0 for an incomplete synchronization.
+        if (!_completed)
+        {
+            _exitCode.Fail();
+        }
+
         if (_logger.IsEnabled(LogLevel.Information))
         {
             _logger.LogInformation("{AppName} stopping gracefully...", _appOptions.Name);
@@ -89,6 +98,10 @@ public sealed class Application : BackgroundService
                 LogCertificateExpiryWarning(settings);
             }
 
+            // Encryption policy is unconditional — it must not depend on
+            // whether connectivity health checks happen to be enabled.
+            ValidateSqlEncryption();
+
             if (_appOptions.EnableHealthChecks)
             {
                 await PerformHealthChecksAsync(settings, stoppingToken).ConfigureAwait(false);
@@ -106,6 +119,7 @@ public sealed class Application : BackgroundService
             if (_appOptions.ValidateOnly)
             {
                 await ValidateConfiguredListsAsync(settings, stoppingToken).ConfigureAwait(false);
+                _completed = true;
                 _logger.LogInformation("Validation-only mode completed successfully; no data was synchronized.");
                 return;
             }
@@ -115,36 +129,37 @@ public sealed class Application : BackgroundService
                 daily: _appOptions.DailyMode,
                 cancellationToken: stoppingToken).ConfigureAwait(false);
 
+            _completed = true;
             _logger.LogInformation("SharePoint to SQL synchronization completed successfully");
         }
         catch (SyncPartialFailureException ex)
         {
+            _exitCode.Fail(SyncExitCode.PartialFailure);
             _logger.LogError(
                 ex,
                 "Synchronization partially failed: {Failed} of {Total} list(s) failed. Successful lists are committed; fix the failing list(s) and re-run.",
                 ex.FailedLists,
                 ex.TotalLists);
-            _exitCode.Fail(SyncExitCode.PartialFailure);
         }
         catch (StartupConfigurationException ex)
         {
-            _logger.LogError(ex, "Startup configuration is invalid: {Message}", ex.Message);
             _exitCode.Fail(SyncExitCode.ConfigurationFailure);
+            _logger.LogError(ex, "Startup configuration is invalid: {Message}", ex.Message);
         }
         catch (HealthCheckFailedException ex)
         {
-            _logger.LogError(ex, "Startup health checks failed: {Message}", ex.Message);
             _exitCode.Fail(SyncExitCode.HealthCheckFailure);
+            _logger.LogError(ex, "Startup health checks failed: {Message}", ex.Message);
         }
         catch (OperationCanceledException)
         {
-            _logger.LogWarning("SharePoint to SQL synchronization was cancelled.");
             _exitCode.Fail();
+            _logger.LogWarning("SharePoint to SQL synchronization was cancelled.");
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Application failed with error: {Message}", ex.Message);
             _exitCode.Fail();
+            _logger.LogError(ex, "Application failed with error: {Message}", ex.Message);
         }
         finally
         {
@@ -172,7 +187,9 @@ public sealed class Application : BackgroundService
 
         _logger.LogInformation("SharePoint Configuration:");
         _logger.LogInformation("  Site URL: {SiteUrl}", _sharePointOptions.SiteUrl);
-        _logger.LogInformation("  Username: {Username}", MaskSensitiveData(_sharePointOptions.Username, 3));
+        _logger.LogInformation(
+            "  Username: {Username}",
+            string.IsNullOrEmpty(_sharePointOptions.Username) ? "****** (not configured)" : "******");
         _logger.LogInformation("  Password: ****** (hidden)");
         _logger.LogInformation("  Timeout: {TimeoutSeconds}s", _sharePointOptions.TimeoutSeconds);
         _logger.LogInformation("  Max Retries: {MaxRetries}", _sharePointOptions.MaxRetries);
@@ -195,14 +212,18 @@ public sealed class Application : BackgroundService
         SqlConnectionString = _sqlOptions.ConnectionString,
         TenantId = _sharePointOptions.TenantId,
         ClientId = _sharePointOptions.ClientId,
-        CertificatePath = _sharePointOptions.CertificatePath,
+        CertificatePath = _sharePointOptions.CertificatePath is string certPath
+            ? SharePointOptions.ResolvePath(certPath)
+            : null,
         CertificatePassword = _sharePointOptions.CertificatePassword,
         CommandTimeoutSeconds = _sqlOptions.CommandTimeoutSeconds,
         SoftDeleteRetentionDays = _sqlOptions.SoftDeleteRetentionDays,
+        AllowEmptyFullSync = _sqlOptions.AllowEmptyFullSync,
         BatchSize = _sqlOptions.BatchSize,
         SharePointPageSize = _sqlOptions.SharePointPageSize ?? _sqlOptions.BatchSize,
         SqlBulkCopyBatchSize = _sqlOptions.SqlBulkCopyBatchSize ?? _sqlOptions.BatchSize,
         MaxRetries = _sharePointOptions.MaxRetries,
+        SharePointTimeoutSeconds = _sharePointOptions.TimeoutSeconds,
         InitialRetryDelayMs = _sharePointOptions.InitialRetryDelayMs,
         EnableMetrics = _appOptions.EnableMetrics,
         MaxParallelLists = _appOptions.MaxParallelLists,
@@ -254,6 +275,19 @@ public sealed class Application : BackgroundService
                 $"Legacy configuration '{configPath}' defines no active lists.");
         }
 
+        var collisions = configurations.Values
+            .Where(list => !list.Ignore)
+            .GroupBy(list => SQLInteraction.ToPascalCase(list.Name, false), StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() > 1)
+            .Select(group => string.Join(", ", group.Select(list => list.Name)))
+            .ToList();
+        if (collisions.Count > 0)
+        {
+            throw new StartupConfigurationException(
+                "List names collide after conversion to SQL table names: " +
+                $"{string.Join("; ", collisions)}. Rename the lists in the XML configuration.");
+        }
+
         if (_logger.IsEnabled(LogLevel.Information))
         {
             _logger.LogInformation(
@@ -291,7 +325,7 @@ public sealed class Application : BackgroundService
     private async Task ValidateConfiguredListsAsync(SyncSettings settings, CancellationToken cancellationToken)
     {
         using var spoUser = SPOUserFactory.Create(settings);
-        var checker = new HealthChecker();
+        var checker = new HealthChecker { TimeoutSeconds = settings.SharePointTimeoutSeconds };
 
         var configurations = XmlConfig.ConfigurationReader.GetListConfigurations() ?? [];
         var failures = new List<string>();
@@ -331,12 +365,10 @@ public sealed class Application : BackgroundService
     {
         _logger.LogInformation("Performing startup health checks...");
 
-        ValidateSqlEncryption();
-
         try
         {
             using var spoUser = SPOUserFactory.Create(settings);
-            var checker = new HealthChecker();
+            var checker = new HealthChecker { TimeoutSeconds = settings.SharePointTimeoutSeconds };
 
             var result = await checker.PerformHealthCheckAsync(
                 spoUser,
@@ -375,7 +407,16 @@ public sealed class Application : BackgroundService
             return;
         }
 
-        var builder = new SqlConnectionStringBuilder(_sqlOptions.ConnectionString);
+        SqlConnectionStringBuilder builder;
+        try
+        {
+            builder = new SqlConnectionStringBuilder(_sqlOptions.ConnectionString);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new StartupConfigurationException(
+                $"SQL connection string is invalid: {ex.Message}", ex);
+        }
         bool encryptionEnabled = builder.ContainsKey("Encrypt") &&
             string.Equals(builder["Encrypt"]?.ToString(), "True", StringComparison.OrdinalIgnoreCase);
         bool trustsServerCertificate = builder.ContainsKey("TrustServerCertificate") &&
@@ -388,20 +429,6 @@ public sealed class Application : BackgroundService
         }
     }
 
-    private static string MaskSensitiveData(string value, int visibleChars = 3)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return "****** (not configured)";
-        }
-
-        if (value.Length <= visibleChars)
-        {
-            return new string('*', value.Length);
-        }
-
-        return value[..visibleChars] + new string('*', value.Length - visibleChars);
-    }
 
     private static string MaskConnectionString(string connectionString)
     {

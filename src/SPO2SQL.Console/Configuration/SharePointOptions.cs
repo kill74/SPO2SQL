@@ -54,6 +54,17 @@ public record SharePointOptions : IValidatableObject
                 [nameof(SiteUrl)]);
         }
 
+        if (Uri.TryCreate(SiteUrl, UriKind.Absolute, out var siteUriWithExtras) &&
+            (!string.IsNullOrEmpty(siteUriWithExtras.UserInfo) ||
+             !string.IsNullOrEmpty(siteUriWithExtras.Query) ||
+             !string.IsNullOrEmpty(siteUriWithExtras.Fragment)))
+        {
+            yield return new ValidationResult(
+                "SharePoint site URL must not contain credentials, query, or fragment " +
+                "components; use Username/Password or app-only authentication instead.",
+                [nameof(SiteUrl)]);
+        }
+
         if (!string.IsNullOrWhiteSpace(Username) &&
             !new EmailAddressAttribute().IsValid(Username))
         {
@@ -86,18 +97,30 @@ public record SharePointOptions : IValidatableObject
                     [nameof(ClientId)]);
             }
 
-            if (!File.Exists(CertificatePath))
+            if (!File.Exists(ResolvePath(CertificatePath)))
             {
                 yield return new ValidationResult(
                     $"The configured SharePoint certificate was not found: '{CertificatePath}'.",
                     [nameof(CertificatePath)]);
             }
-            else if (ValidateCertificate(CertificatePath, CertificatePassword) is ValidationResult certificateResult)
+            else if (ValidateCertificate(ResolvePath(CertificatePath), CertificatePassword) is ValidationResult certificateResult)
             {
                 yield return certificateResult;
             }
         }
     }
+
+    /// <summary>Resolves a possibly-relative configured path against the application directory.</summary>
+    internal static string ResolvePath(string? path) =>
+        string.IsNullOrEmpty(path)
+            ? string.Empty
+            : Path.IsPathRooted(path) ? path : Path.Combine(AppContext.BaseDirectory, path);
+
+    // Records synthesize a ToString printing every member; never let secrets
+    // reach logs/debug displays through it.
+    public override string ToString() =>
+        $"SharePointOptions {{ SiteUrl = {SiteUrl}, Username = ***, Password = ***, " +
+        $"TenantId = {TenantId}, ClientId = {ClientId}, CertificatePath = {CertificatePath}, CertificatePassword = *** }}";
 
     private static ValidationResult? ValidateCertificate(string certificatePath, string? certificatePassword)
     {
@@ -108,7 +131,7 @@ public record SharePointOptions : IValidatableObject
                 certificatePath,
                 string.IsNullOrWhiteSpace(certificatePassword) ? null : certificatePassword);
         }
-        catch (Exception ex) when (ex is CryptographicException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is CryptographicException or IOException or UnauthorizedAccessException or ArgumentException)
         {
             return new ValidationResult(
                 $"The configured SharePoint certificate could not be loaded: {ex.Message}",
@@ -117,10 +140,25 @@ public record SharePointOptions : IValidatableObject
 
         using (certificate)
         {
-            if (certificate.NotAfter.ToUniversalTime() < DateTime.UtcNow)
+            DateTime nowUtc = DateTime.UtcNow;
+            if (certificate.NotAfter.ToUniversalTime() < nowUtc)
             {
                 return new ValidationResult(
                     $"The configured SharePoint certificate expired on {certificate.NotAfter:yyyy-MM-dd}.",
+                    [nameof(CertificatePath)]);
+            }
+
+            if (certificate.NotBefore.ToUniversalTime() > nowUtc)
+            {
+                return new ValidationResult(
+                    $"The configured SharePoint certificate is not valid until {certificate.NotBefore:yyyy-MM-dd}.",
+                    [nameof(CertificatePath)]);
+            }
+
+            if (!certificate.HasPrivateKey)
+            {
+                return new ValidationResult(
+                    "The configured SharePoint certificate has no private key; app-only authentication requires the PFX private key.",
                     [nameof(CertificatePath)]);
             }
         }

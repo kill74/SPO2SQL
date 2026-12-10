@@ -9,6 +9,22 @@ namespace SPO2SQL.Console.Tests;
 public class ApplicationOptionsTests
 {
     [Fact]
+    public void Validate_WithUndefinedLogLevel_ReturnsError()
+    {
+        var options = new ApplicationOptions { LogLevel = (Microsoft.Extensions.Logging.LogLevel)999 };
+
+        var results = new List<System.ComponentModel.DataAnnotations.ValidationResult>();
+        System.ComponentModel.DataAnnotations.Validator.TryValidateObject(
+            options,
+            new System.ComponentModel.DataAnnotations.ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        results.Should().Contain(result =>
+            result.ErrorMessage != null && result.ErrorMessage.Contains("LogLevel"));
+    }
+
+    [Fact]
     public void ApplicationOptions_DefaultValues_AreSet()
     {
         var options = new ApplicationOptions();
@@ -21,6 +37,7 @@ public class ApplicationOptionsTests
         options.MaxParallelLists.Should().Be(8);
         options.ValidateOnly.Should().BeFalse();
         options.EnableConsoleTelemetry.Should().BeFalse();
+        options.EnableTracing.Should().BeTrue();
         options.JsonConsoleLogging.Should().BeFalse();
         options.ShutdownTimeoutSeconds.Should().Be(300);
     }
@@ -53,6 +70,37 @@ public class SharePointOptionsTests
 
         Validate(options).Should().BeEmpty();
         options.HasAppOnlyAuth.Should().BeFalse();
+    }
+
+    [Fact]
+    public void Validate_WithUserInfoInSiteUrl_ReturnsError()
+    {
+        var options = new SharePointOptions
+        {
+            SiteUrl = "https://user:TOPSECRET@contoso.sharepoint.com",
+            Username = "user@contoso.com",
+            Password = "secret"
+        };
+
+        Validate(options).Should().Contain(result =>
+            result.ErrorMessage != null &&
+            result.ErrorMessage.Contains("must not contain credentials"));
+    }
+
+    [Fact]
+    public void ToString_RedactsSecrets()
+    {
+        var sharePoint = new SharePointOptions
+        {
+            SiteUrl = "https://contoso.sharepoint.com",
+            Username = "user@contoso.com",
+            Password = "TOPSECRET1",
+            CertificatePassword = "TOPSECRET2"
+        };
+        sharePoint.ToString().Should().NotContain("TOPSECRET");
+
+        var sql = new SqlOptions { ConnectionString = "Server=x;Password=TOPSECRET3;" };
+        sql.ToString().Should().NotContain("TOPSECRET");
     }
 
     [Fact]
