@@ -25,7 +25,16 @@ public sealed record SyncSettings
 
     public int CommandTimeoutSeconds { get; init; } = 300;
 
+    /// <summary>Days to keep soft-deleted rows before hard deletion. 0 disables retention.</summary>
+    public int SoftDeleteRetentionDays { get; init; }
+
     public int BatchSize { get; init; } = 500;
+
+    /// <summary>Items requested per SharePoint page (fallback already resolved by the host).</summary>
+    public int SharePointPageSize { get; init; } = 500;
+
+    /// <summary>Rows sent per SQL bulk-copy batch (fallback already resolved by the host).</summary>
+    public int SqlBulkCopyBatchSize { get; init; } = 500;
 
     public int MaxRetries { get; init; } = 3;
 

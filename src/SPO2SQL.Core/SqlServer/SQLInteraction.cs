@@ -67,7 +67,18 @@ internal sealed class SQLInteraction : IDisposable
     /// <summary>Rows sent to SQL Server per bulk-copy batch.</summary>
     public int BatchSize { get; set; } = 80;
 
+    /// <summary>Days to keep soft-deleted rows before hard deletion. 0 disables retention.</summary>
+    public int SoftDeleteRetentionDays { get; set; }
+
+    /// <summary>Retries for the SQL apply phase (transient errors only, e.g. deadlocks).</summary>
+    public int MaxRetries { get; set; } = 3;
+
+    public int InitialRetryDelayMs { get; set; } = 1000;
+
     public CancellationToken CancellationToken { get; set; }
+
+    /// <summary>Items read from SharePoint during the last transfer (streamed, not materialised).</summary>
+    public int ItemsRead { get; private set; }
 
     /// <summary>Items successfully written during the last transfer.</summary>
     public int ProcessedItems { get; private set; }
@@ -133,25 +144,37 @@ internal sealed class SQLInteraction : IDisposable
 
         CurrentTime = DateTime.UtcNow;
 
-        bool tableExists = await store.TableExistsAsync(CancellationToken).ConfigureAwait(false);
+        (bool tableExists, DateTime? lastSync) =
+            await store.GetTableExistsAndLastSyncAsync(CancellationToken).ConfigureAwait(false);
 
-        if (DailyMode && tableExists)
+        // Restrict the SharePoint read to the mapped fields when the config
+        // has an explicit column mapping. SPOList intersects these with the
+        // list's real fields before paging, so stale names are harmless.
+        var selectedColumns = ConfigurationReader.GetSelectedColumns(List.Name);
+        if (selectedColumns != null)
         {
-            DateTime? lastSync = await store.GetLastSyncDateAsync(CancellationToken).ConfigureAwait(false);
-            if (lastSync.HasValue)
-            {
-                Logger.Log(1, "[Build] Applying incremental filter: Modified >= " + lastSync.Value.ToString("O", CultureInfo.InvariantCulture));
-                List.CAMLQuery = CamlQueryBuilder.BuildDateRangeQuery("Modified", lastSync.Value, CurrentTime);
-            }
+            List.RequestedFieldInternalNames = selectedColumns.Values
+                .Where(mapping => !mapping.Ignore)
+                .Select(mapping => mapping.Source)
+                .ToArray();
         }
 
-        _readIsComplete = string.IsNullOrEmpty(List.CAMLQuery);
+        if (DailyMode && tableExists && lastSync.HasValue)
+        {
+            Logger.Log(1, "[Build] Applying incremental filter: Modified >= " + lastSync.Value.ToString("O", CultureInfo.InvariantCulture));
+            List.IncrementalFromUtc = lastSync.Value;
+            List.IncrementalToUtc = CurrentTime;
+        }
+
+        _readIsComplete = string.IsNullOrEmpty(List.CAMLQuery) && !List.IncrementalFromUtc.HasValue;
 
         Logger.Log(1, "[Build] Initializing SharePoint list structure...");
         using (Activity? readActivity = SyncTracing.Source.StartActivity("spo2sql.sharepoint.read", ActivityKind.Client))
         {
             readActivity?.SetTag(SyncTracing.ListTag, List.Name);
-            await List.BuildAsync(CancellationToken).ConfigureAwait(false);
+            // Metadata only (context + fields + prepared query); the items
+            // themselves stream page-by-page during ApplyAsync.
+            await List.LoadListMetadataAsync(CancellationToken).ConfigureAwait(false);
         }
 
         FNDictionary = new Dictionary<string, Field>(StringComparer.OrdinalIgnoreCase);
@@ -178,37 +201,118 @@ internal sealed class SQLInteraction : IDisposable
         SqlSyncStore store = _store
             ?? throw new InvalidOperationException("BuildAsync must be called before applying data.");
 
+        DateTime startedUtc = DateTime.UtcNow;
+        var stopwatch = Stopwatch.StartNew();
+        Guid runId = Guid.NewGuid();
+        string mode = (fullSync || _readIsComplete) ? "Full" : "Incremental";
+        int itemsRead = 0;
+
         try
         {
-            var items = new ISyncItem[List.ItemCollection.Count];
-            for (int i = 0; i < items.Length; i++)
-            {
-                items[i] = new ListItemSyncItem(List.ItemCollection[i]);
-            }
-
             var request = new ApplyRequest
             {
                 Snapshot = CurrentTime,
                 Checkpoint = CurrentTime,
-                RunId = Guid.NewGuid(),
+                RunId = runId,
                 Columns = _columns,
                 Fields = _batchFields,
-                Items = items,
+                // Items arrive via the paged apply below; each SharePoint page
+                // is bulk-copied into staging as it is read.
+                Items = [],
                 BatchSize = BatchSize,
                 FullSync = fullSync || _readIsComplete
             };
 
-            ApplyResult result = await store.ApplyAsync(request, CancellationToken).ConfigureAwait(false);
+            using Activity? applyActivity = SyncTracing.Source.StartActivity("spo2sql.sql.apply", ActivityKind.Client);
+            applyActivity?.SetTag(SyncTracing.ListTag, List.Name);
+            applyActivity?.SetTag(SyncTracing.ModeTag, fullSync ? "full" : "incremental");
 
+            async IAsyncEnumerable<IReadOnlyList<ISyncItem>> StreamItems()
+            {
+                await foreach (List<ListItem> page in List.ReadPagesAsync(CancellationToken).ConfigureAwait(false))
+                {
+                    var pageItems = new ISyncItem[page.Count];
+                    for (int i = 0; i < page.Count; i++)
+                    {
+                        pageItems[i] = new ListItemSyncItem(page[i]);
+                    }
+
+                    itemsRead += pageItems.Length;
+                    yield return pageItems;
+                }
+            }
+
+            // The apply is a single idempotent transaction (staging upsert by
+            // SourceItemId), so retrying it wholesale on transient SQL errors
+            // (deadlock, timeout, Azure transient faults) is safe. Each attempt
+            // gets a fresh page stream: ReadPagesAsync restarts at page one,
+            // matching the rolled-back staging of the failed attempt.
+            var retryPolicy = new RetryPolicy(MaxRetries, InitialRetryDelayMs);
+            ApplyResult result = await retryPolicy.ExecuteWithRetryAsync(
+                () =>
+                {
+                    itemsRead = 0;
+                    return store.ApplyPagedAsync(request, StreamItems(), CancellationToken);
+                },
+                CancellationToken,
+                $"Apply SQL batch for '{List.Name}'").ConfigureAwait(false);
+
+            ItemsRead = itemsRead;
+            applyActivity?.SetTag(SyncTracing.RowsTag, itemsRead);
             ProcessedItems = result.Updated + result.Inserted;
             FailedItems = 0;
 
             Logger.Log(1, $"[Apply] Processed: {ProcessedItems}, Soft-deleted: {result.SoftDeleted}");
+
+            stopwatch.Stop();
+
+            if (SoftDeleteRetentionDays > 0)
+            {
+                try
+                {
+                    await store.DeleteExpiredSoftDeletedAsync(
+                        SoftDeleteRetentionDays, DateTime.UtcNow, CancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception retentionEx)
+                {
+                    // Retention is housekeeping: the sync itself already
+                    // committed, so a cleanup failure must not fail the list.
+                    Logger.LogError("[Apply] Soft-delete retention cleanup failed (sync data unaffected)", retentionEx);
+                }
+            }
+
+            await TryRecordSyncRunAsync(store, new SyncRunRecord(
+                runId, TableName, List.Name, mode, "Completed",
+                itemsRead, result.Updated, result.Inserted, result.SoftDeleted,
+                startedUtc, DateTime.UtcNow, stopwatch.ElapsedMilliseconds, null))
+                .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
+            stopwatch.Stop();
+            ItemsRead = itemsRead;
             Logger.LogError("[Apply] Critical failure during apply", ex);
+
+            await TryRecordSyncRunAsync(store, new SyncRunRecord(
+                runId, TableName, List.Name, mode, "Failed",
+                itemsRead, 0, 0, 0,
+                startedUtc, DateTime.UtcNow, stopwatch.ElapsedMilliseconds, ex.Message))
+                .ConfigureAwait(false);
+
             throw;
+        }
+    }
+
+    private static async Task TryRecordSyncRunAsync(SqlSyncStore store, SyncRunRecord record)
+    {
+        try
+        {
+            await store.RecordSyncRunAsync(record, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // History recording must never mask the sync outcome.
+            Logger.LogError("[Apply] Failed to record sync run history", ex);
         }
     }
 

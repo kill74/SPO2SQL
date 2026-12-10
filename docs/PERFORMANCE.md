@@ -26,10 +26,10 @@ specific hot method that actually shows up.
 ## Optimizations applied
 
 - **`Sql:BatchSize` default raised from 80 to 500** (`SqlOptions`,
-  `SyncSettings`, `appsettings.json`). The same value controls both the
-  SharePoint page size and the `SqlBulkCopy` batch size. Larger batches cut SQL
-  round trips and network overhead substantially for large lists while keeping
-  the write transaction short. The configured range is 10–1000; tune per tenant.
+  `SyncSettings`, `appsettings.json`), used as the shared fallback for the
+  SharePoint page size (`Sql:SharePointPageSize`) and the `SqlBulkCopy` batch
+  size (`Sql:SqlBulkCopyBatchSize`), which are tuned independently. Larger
+  pages cut CSOM round trips; larger bulk batches cut flush overhead.
 - **Flattened column/field mappings** in `SQLInteraction.BuildDictionary` into a
   contiguous array reused by every row. `BuildInsertBatch` now iterates that
   array with an index instead of re-enumerating `FNDictionary` for each row.
@@ -54,6 +54,27 @@ specific hot method that actually shows up.
   `ClientContext` (CSOM contexts are not thread-safe), but only the first list
   pointing at a site pays the extra `Load(web, Title/Url)` round trip. With 8
   concurrent lists on one site this removes 7 redundant server calls.
+
+- **SharePoint reads request only mapped fields.** The paging query carries a
+  CAML `ViewFields` projection (intersected with the list's real fields) and an
+  explicit `RowLimit` on both full and incremental reads, instead of fetching
+  every field of every item and filtering afterwards.
+- **Pages stream into staging.** Items are bulk-copied page-by-page inside the
+  apply transaction (upsert once at the end) rather than materialised
+  whole-list in memory first; memory is bounded by one page plus staging.
+- **Per-request retry.** SharePoint pages and metadata loads retry in place
+  (honouring `Retry-After`); a transient failure on page N no longer re-reads
+  pages 0..N-1. The SQL apply retries wholesale on transient SQL errors.
+- **Auth token cache per site**, config-parse caching, an ensured-schema cache
+  (skips `sys.columns`/index re-checks per list per run), a `#staging` index
+  for batches over 1000 rows, and a unique filtered index on `SourceItemId`
+  for new tables.
+
+- **Microsoft Graph spike** (`docs/GRAPH-SPIKE.md`): a prototype Graph reader
+  (paging + delta queries + CSOM-compatible conversion) exists under
+  `SPO2SQL.Core/SharePoint/Graph/` with fake-HTTP unit tests. It is not wired
+  into the pipeline; if a live benchmark shows the SharePoint read dominating
+  after the optimizations above, Graph delta queries are the next lever.
 
 ## Further tuning knobs (no code change required)
 

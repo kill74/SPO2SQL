@@ -2,8 +2,10 @@
 
 [![CI](https://github.com/kill74/SPO2SQL/actions/workflows/ci.yml/badge.svg)](https://github.com/kill74/SPO2SQL/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/kill74/SPO2SQL/actions/workflows/codeql.yml/badge.svg)](https://github.com/kill74/SPO2SQL/actions/workflows/codeql.yml)
-[![.NET 8](https://img.shields.io/badge/.NET-8-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/)
+[![.NET 10](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/kill74/SPO2SQL)](https://github.com/kill74/SPO2SQL/releases)
+[![Docs](https://img.shields.io/badge/docs-online-brightgreen)](https://kill74.github.io/SPO2SQL/)
 
 SPO2SQL is a .NET console service that replicates SharePoint Online list data into
 SQL Server. It is designed for unattended, scheduled execution: configuration is
@@ -51,7 +53,7 @@ The synchronizer is built around a small set of guarantees:
 | Mapping | Per-list and per-column rules for inclusion, exclusion, destination names and SQL types, read from the legacy XML file. |
 | Resilience | Exponential backoff with jitter for transient SharePoint/network failures; cancellation rolls back cleanly. |
 | Authentication | Certificate-based app-only credentials (recommended, MFA/Conditional Access compatible); username/password remains a legacy fallback. |
-| Operations | Startup health checks for SharePoint and SQL, structured logging, OpenTelemetry metrics and spans, stable exit code. |
+| Operations | Startup health checks, `--validate-only` pre-flight, per-run `SyncRuns` history, structured (optional JSON) logging, OpenTelemetry metrics/spans, distinct exit codes (0–4). |
 
 ---
 
@@ -103,7 +105,7 @@ SPOtoSQL-Snapshots/            Historical .NET Framework source (reference only)
 | SharePoint access | `Microsoft.SharePointOnline.CSOM` |
 | Authentication | `Microsoft.Identity.Client` (MSAL) |
 | SQL access | `Microsoft.Data.SqlClient` |
-| Hosting, options, logging | `Microsoft.Extensions.*` 9.0 (targets `net8.0`) |
+| Hosting, options, logging | `Microsoft.Extensions.*` 10.0 (targets `net10.0`) |
 | Windows credential store | `System.Security.Cryptography.ProtectedData` |
 | Testing | xUnit, FluentAssertions, NSubstitute, coverlet |
 
@@ -113,7 +115,7 @@ SPOtoSQL-Snapshots/            Historical .NET Framework source (reference only)
 
 ### Prerequisites
 
-- .NET SDK 8.0 (pinned through `global.json`)
+- .NET SDK 10.0 (pinned through `global.json`)
 - Network access to the target SharePoint Online site
 - SQL Server with `CREATE TABLE` / `ALTER` rights on the destination database
 - An app registration with SharePoint application permissions (recommended), or a
@@ -138,8 +140,18 @@ dotnet run --project src/SPO2SQL.Console/SPO2SQL.Console.csproj
 ```
 
 `Application:DailyMode` selects the mode: `true` for incremental sync, `false` for a
-full transfer and reconciliation. The process returns `0` on success and `1` on
-validation, health-check or synchronization failure.
+full transfer and reconciliation. Exit codes: `0` success, `1` generic failure,
+`2` configuration invalid, `3` health-check failure, `4` partial failure (some
+lists failed; the rest committed). Run `--validate-only` as a no-write pre-flight.
+See [`docs/OPERATIONS.md`](docs/OPERATIONS.md) for deployment, monitoring and
+runbook guidance.
+
+A successful run ends with a per-run summary (and writes one `SyncRuns` history
+row per list):
+
+```text
+Sync summary: 12/12 list(s) succeeded, 0 failed.
+```
 
 ---
 
@@ -182,13 +194,18 @@ Configuration is resolved in this order (later sources win):
     "ConnectionString": "Server=sql01;Database=SPO2SQL;Encrypt=true;TrustServerCertificate=false;Integrated Security=true;",
     "CommandTimeoutSeconds": 300,
     "BatchSize": 500,
+    "SharePointPageSize": 500,
+    "SqlBulkCopyBatchSize": 500,
+    "SoftDeleteRetentionDays": 0,
     "EnforceEncryption": true
   }
 }
 ```
 
-`Sql:BatchSize` controls both the SharePoint page size and the number of rows sent
-per staging bulk-copy batch. `Application:EnableMetrics` publishes the `SPO2SQL`
+`Sql:BatchSize` is the shared fallback for the SharePoint page size
+(`Sql:SharePointPageSize`) and the number of rows sent per staging bulk-copy batch
+(`Sql:SqlBulkCopyBatchSize`); set either one explicitly to tune the two independently.
+`Application:EnableMetrics` publishes the `SPO2SQL`
 OpenTelemetry meter and activity source; without `OTEL_EXPORTER_OTLP_ENDPOINT` both
 are written to the console.
 
@@ -250,10 +267,11 @@ Each list is synchronized independently:
 2. **Read source.** A full read enumerates every page of the list. An incremental
    read filters on `Modified` between the watermark and the run-start timestamp,
    captured before the read so items changed during the run are picked up next time.
+   Reads request only the mapped fields and stream page-by-page into staging.
 3. **Map columns.** SharePoint fields are mapped to destination columns according
    to the XML configuration and their SQL types.
-4. **Stage.** Rows are bulk-copied into a temporary staging table inside the write
-   transaction.
+4. **Stage.** Each page is bulk-copied into a temporary staging table inside the
+   write transaction as it is read (bounded memory on large lists).
 5. **Apply.** Set-based upsert by `SourceItemId`; on a complete read, rows missing
    from the source are soft-deleted (`IsDeleted` / `DeletedUtc`).
 6. **Commit.** The checkpoint is updated in the same transaction and committed with
@@ -261,8 +279,8 @@ Each list is synchronized independently:
 
 Operational properties:
 
-- Lists are read with explicit paging (`BatchSize` items per page); large lists are
-  not truncated.
+- Lists are read with explicit paging (`Sql:SharePointPageSize` items per page);
+  large lists are not truncated.
 - Only additive columns are created. Existing columns, types and rows are never
   altered or removed.
 - A failed health check stops the application before any synchronization starts.
@@ -277,9 +295,12 @@ Operational properties:
   legacy static logger used by the core library.
 - OpenTelemetry meter `SPO2SQL` with per-list counters and duration histograms
   (`spo2sql.lists.synced`, `spo2sql.items.*`, `spo2sql.sync.duration`).
-- Spans for each list synchronization, SharePoint read, transformation and SQL bulk
-  copy (`SPO2SQL` activity source).
-- Exporters: console by default; OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+- Spans for each list synchronization, SharePoint read and SQL apply
+  (`SPO2SQL` activity source).
+- Exporters: OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; console export is
+  development-only (`Application:EnableConsoleTelemetry`).
+- One `SyncRuns` history row per list per run (status, counts, duration, error)
+  persisted in SQL — see `docs/OPERATIONS.md` for freshness/failure queries.
 
 ---
 
@@ -313,12 +334,15 @@ GitHub Actions runs on pushes to `main`/`master`/`develop` and on pull requests:
 1. Restore (NuGet audit enabled)
 2. Build with warnings as errors
 3. Formatting verification
-4. Unit tests with coverage upload
+4. Unit tests with coverage upload and a minimum-coverage ratchet gate
 5. NuGet vulnerability audit
 
 A separate integration job starts SQL Server in Docker and runs the integration
 suite. CodeQL analysis is configured independently. GitLab CI mirrors the build,
-test, format and audit stages.
+test, format and audit stages. Dependabot proposes weekly NuGet/GitHub Actions
+updates. Pushing a `v*` tag runs the release workflow (per-RID publish bundles
+attached to a GitHub release), and pushes touching `docs/**` deploy the
+GitHub Pages site.
 
 ---
 
@@ -345,17 +369,20 @@ See [`docs/SECURITY.md`](docs/SECURITY.md) for the full guidance.
 - Incremental runs detect modifications and insertions only. Deletions are
   reconciled by a full sync (`Application:DailyMode=false`), which soft-deletes
   missing items.
-- `SourceItemId` has a non-unique index; a unique index requires an explicit
-  deduplication migration on tables that already contain snapshot history.
-- No retention policy exists yet for soft-deleted or historical rows.
-- The list-specific data-quality routines in `SPO2SQL.Core/SharePoint` are
-  implemented but not invoked by the default orchestration.
+- Existing tables keep their original non-unique `SourceItemId` index until
+  migrated with `deployment/sql/unique-sourceitemid-index.sql` (de-duplicates,
+  then creates the unique filtered index the application creates for new tables).
+- Soft-delete retention is opt-in (`Sql:SoftDeleteRetentionDays`, default off);
+  historical `SyncRuns` rows are kept indefinitely.
+- The Microsoft Graph reader is a prototype (`docs/GRAPH-SPIKE.md`) and is
+  not used by the default sync; CSOM remains the production read path.
 - Live SharePoint integration tests are not part of the automated suite.
 
 ---
 
 ## Contributing
 
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for setup, standards and the PR checklist.
 Work on feature branches; `master` receives changes through reviewed pull requests.
 Keep the local validation loop green before opening a PR:
 

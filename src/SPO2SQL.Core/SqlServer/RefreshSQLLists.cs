@@ -7,6 +7,19 @@ using SPO2SQL.XmlConfig;
 
 namespace SPO2SQL.SqlServer;
 
+/// <summary>
+/// Thrown after all lists were attempted when at least one list failed.
+/// Lists that succeeded are already committed (per-list transactions), so the
+/// host maps this to its own exit code instead of a generic failure.
+/// </summary>
+internal sealed class SyncPartialFailureException(string message, int failedLists, int totalLists)
+    : InvalidOperationException(message)
+{
+    public int FailedLists { get; } = failedLists;
+
+    public int TotalLists { get; } = totalLists;
+}
+
 internal sealed class RefreshSQLLists
 {
     public static async Task SPOtoSQLUpdateAsync(
@@ -60,10 +73,15 @@ internal sealed class RefreshSQLLists
                     }
                 }).ConfigureAwait(false);
 
+            Logger.LogInformation(
+                $"Sync summary: {activeLists.Length - failedLists}/{activeLists.Length} list(s) succeeded, {failedLists} failed.");
+
             if (failedLists > 0)
             {
-                throw new InvalidOperationException(
-                    $"Synchronization failed for {failedLists} configured list(s).");
+                throw new SyncPartialFailureException(
+                    $"Synchronization failed for {failedLists} of {activeLists.Length} configured list(s).",
+                    failedLists,
+                    activeLists.Length);
             }
         }
         catch (OperationCanceledException)
@@ -104,7 +122,9 @@ internal sealed class RefreshSQLLists
                 Site = ctxURL,
                 SPOUser = user,
                 Name = listName,
-                PageSize = settings.BatchSize
+                PageSize = settings.SharePointPageSize,
+                MaxRetries = settings.MaxRetries,
+                InitialRetryDelayMs = settings.InitialRetryDelayMs
             };
 
             using var sqlInteraction = new SQLInteraction
@@ -112,10 +132,17 @@ internal sealed class RefreshSQLLists
                 List = spoList,
                 DailyMode = daily,
                 CommandTimeoutSeconds = settings.CommandTimeoutSeconds,
-                BatchSize = settings.BatchSize,
+                BatchSize = settings.SqlBulkCopyBatchSize,
+                SoftDeleteRetentionDays = settings.SoftDeleteRetentionDays,
+                MaxRetries = settings.MaxRetries,
+                InitialRetryDelayMs = settings.InitialRetryDelayMs,
                 CancellationToken = cancellationToken
             };
 
+            // Backstop retry for connection/schema/context setup in BuildAsync.
+            // SharePoint page reads already retry per page (SPOList) and the SQL
+            // apply retries transient faults (SQLInteraction), so this only
+            // fires when setup itself fails transiently.
             var retryPolicy = new RetryPolicy(settings.MaxRetries, settings.InitialRetryDelayMs);
             await retryPolicy.ExecuteWithRetryAsync(
                 () => sqlInteraction.BuildAsync(),
@@ -133,7 +160,7 @@ internal sealed class RefreshSQLLists
                 await sqlInteraction.CurrentTimeUpdateAsync().ConfigureAwait(false);
             }
 
-            statistics.TotalItemsProcessed = spoList.ItemCollection.Count;
+            statistics.TotalItemsProcessed = sqlInteraction.ItemsRead;
             statistics.SuccessfulUpdates = sqlInteraction.ProcessedItems;
             statistics.FailedUpdates = sqlInteraction.FailedItems;
             statistics.EndTime = DateTime.UtcNow;

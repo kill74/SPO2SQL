@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Security;
 using System.Security.Cryptography.X509Certificates;
@@ -18,8 +19,9 @@ public sealed class SPOUser : IDisposable
     private readonly X509Certificate2? _certificate;
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
 
-    private AuthenticationResult? _tokenResult;
-    private string? _lastSiteUrl;
+    // One cached token per OAuth scope. The previous single-slot cache thrashed
+    // (a token POST per request) when parallel lists spanned multiple sites.
+    private readonly ConcurrentDictionary<string, AuthenticationResult> _tokens = new(StringComparer.OrdinalIgnoreCase);
     private bool _disposed;
 
     public string Username { get; }
@@ -67,9 +69,9 @@ public sealed class SPOUser : IDisposable
         _plainPassword = string.Empty;
         Username = $"app:{settings.ClientId}";
 
-        _certificate = string.IsNullOrWhiteSpace(settings.CertificatePassword)
-            ? new X509Certificate2(settings.CertificatePath)
-            : new X509Certificate2(settings.CertificatePath, settings.CertificatePassword);
+        _certificate = X509CertificateLoader.LoadPkcs12FromFile(
+            settings.CertificatePath,
+            string.IsNullOrWhiteSpace(settings.CertificatePassword) ? null : settings.CertificatePassword);
 
         _confidentialApp = ConfidentialClientApplicationBuilder.Create(settings.ClientId)
             .WithAuthority($"https://login.microsoftonline.com/{settings.TenantId}")
@@ -79,23 +81,46 @@ public sealed class SPOUser : IDisposable
         Logger.LogInformation($"Using app-only authentication for client {settings.ClientId}");
     }
 
-    public async Task<string> GetAccessTokenAsync(string siteUrl)
+    /// <summary>SharePoint scope for a site URL: <c>{scheme}://{host}/.default</c>.</summary>
+    internal static string GetSharePointScope(string siteUrl)
+    {
+        var uri = new Uri(siteUrl);
+        return $"{uri.Scheme}://{uri.Host}/.default";
+    }
+
+    public Task<string> GetAccessTokenAsync(string siteUrl)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(siteUrl);
+        return GetAccessTokenAsync(siteUrl, GetSharePointScope(siteUrl));
+    }
+
+    /// <summary>
+    /// Token for an explicit scope (e.g. <c>https://graph.microsoft.com/.default</c>
+    /// for the Graph spike reader). Tokens are cached per scope, so different
+    /// site paths on the same host share one SharePoint token.
+    /// </summary>
+    public async Task<string> GetAccessTokenAsync(string siteUrl, string scope)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(siteUrl);
+        ArgumentException.ThrowIfNullOrWhiteSpace(scope);
+
+        // Lock-free fast path: cache hits are the norm after the first request
+        // per scope, and CSOM invokes this synchronously on every web request.
+        if (_tokens.TryGetValue(scope, out AuthenticationResult? cached) &&
+            cached.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
+        {
+            return cached.AccessToken;
+        }
 
         await _tokenLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_tokenResult != null &&
-                _lastSiteUrl == siteUrl &&
-                _tokenResult.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
+            if (_tokens.TryGetValue(scope, out cached) &&
+                cached.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
             {
-                return _tokenResult.AccessToken;
+                return cached.AccessToken;
             }
-
-            var uri = new Uri(siteUrl);
-            string scope = $"{uri.Scheme}://{uri.Host}/.default";
 
             AuthenticationResult result;
             if (_confidentialApp != null)
@@ -125,9 +150,8 @@ public sealed class SPOUser : IDisposable
                 }
             }
 
-            _tokenResult = result;
-            _lastSiteUrl = siteUrl;
-            Logger.LogDebug("OAuth token acquired successfully for " + siteUrl);
+            _tokens[scope] = result;
+            Logger.LogDebug("OAuth token acquired successfully for " + scope);
             return result.AccessToken;
         }
         finally

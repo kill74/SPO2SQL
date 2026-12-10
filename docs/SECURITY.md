@@ -177,7 +177,7 @@ The application logs the following security-relevant events:
 - Configuration validation failures
 - Credential loading errors
 - Network connection failures
-- Retry attempts and circuit breaker activations
+- Retry attempts (including server-provided Retry-After delays)
 
 ### Log Configuration
 
@@ -232,7 +232,7 @@ The application automatically redacts:
 **Weekly**:
 - Analyze data access patterns
 - Review performance metrics
-- Check for retry/circuit breaker activations
+- Check for retry activity and throttling
 
 **Monthly**:
 - Full security audit of logs
@@ -375,14 +375,9 @@ The application automatically redacts:
 
 - [ ] **Configuration Validation**
   ```bash
-  # Run verify-config script
-  ./scripts/verify-config.sh
-  ```
-
-- [ ] **Test Execution**
-  ```bash
-  # Dry run to validate configuration
-  ./publish/ConsoleApp1Net8 --validate-only
+  # Validate-only pre-flight (options, legacy XML, certificate, health
+  # checks, list access) — writes no data
+  ./publish/SPO2SQL.Console --validate-only
   ```
 
 ### Post-Deployment
@@ -545,12 +540,10 @@ The application automatically redacts:
 
 ## Additional Resources
 
-### Helper Scripts
+### Helper Modes
 
-The `scripts/` directory contains tools to assist with secure configuration:
-
-- **`dotnet run -- --setup-secrets`**: Interactive command to store credentials in the Windows DPAPI-protected user store; on other platforms use environment variables or user secrets.
-- **verify-config.sh**: Validates configuration without exposing credentials
+- **`--setup-secrets`**: Interactive command to store credentials in the Windows DPAPI-protected user store; on other platforms use environment variables or user secrets.
+- **`--validate-only`**: Validates configuration, legacy XML, certificate, health checks and list access without synchronizing any data. See `docs/OPERATIONS.md`.
 
 ### Documentation
 

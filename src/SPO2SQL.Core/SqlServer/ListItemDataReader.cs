@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Data;
+using System.Globalization;
 
 namespace SPO2SQL.SqlServer;
 
@@ -16,13 +17,15 @@ internal sealed class ListItemDataReader : IDataReader
     private readonly (string Column, string Field)[] _fields;
     private readonly DateTime _snapshot;
     private readonly object?[] _values;
+    private readonly Type[] _fieldTypes;
     private int _index = -1;
     private bool _closed;
 
     public ListItemDataReader(
         IReadOnlyList<ISyncItem> items,
         (string Column, string Field)[] fields,
-        DateTime snapshot)
+        DateTime snapshot,
+        IReadOnlyList<SqlColumn>? columns = null)
     {
         ArgumentNullException.ThrowIfNull(items);
         ArgumentNullException.ThrowIfNull(fields);
@@ -31,6 +34,9 @@ internal sealed class ListItemDataReader : IDataReader
         _fields = fields;
         _snapshot = snapshot;
         _values = new object?[fields.Length + 2];
+        _fieldTypes = fields
+            .Select(field => ResolveFieldType(columns, field.Column))
+            .ToArray();
     }
 
     public int FieldCount => _fields.Length + 2;
@@ -67,7 +73,7 @@ internal sealed class ListItemDataReader : IDataReader
         for (int i = 0; i < _fields.Length; i++)
         {
             object rawValue = item[_fields[i].Field];
-            _values[i + 2] = SQLInteraction.ConvertFieldValue(rawValue);
+            _values[i + 2] = CoerceValue(SQLInteraction.ConvertFieldValue(rawValue), _fieldTypes[i]);
         }
 
         return true;
@@ -119,17 +125,112 @@ internal sealed class ListItemDataReader : IDataReader
     {
         0 => typeof(DateTime),
         1 => typeof(int),
-        _ => typeof(object)
+        _ => _fieldTypes[i - 2]
     };
 
-    // Matches the DataTable-based reader this replaces: Snapshot was DateTime,
-    // and every mapped column was added with typeof(object).
+    // Snapshot/SourceItemId keep their fixed types. Mapped fields report the
+    // CLR type matching their destination SQL type when the caller supplied
+    // columns (letting SqlBulkCopy avoid per-value variant inference), and
+    // object otherwise — including sql_variant (Calculated fields), whose
+    // runtime values legitimately vary per row.
     public string GetDataTypeName(int i) => i switch
     {
         0 => nameof(DateTime),
         1 => nameof(Int32),
-        _ => nameof(Object)
+        _ => _fieldTypes[i - 2] == typeof(byte[]) ? "VarBinary" : _fieldTypes[i - 2].Name
     };
+
+    private static Type ResolveFieldType(IReadOnlyList<SqlColumn>? columns, string columnName)
+    {
+        if (columns == null)
+        {
+            return typeof(object);
+        }
+
+        foreach (SqlColumn column in columns)
+        {
+            if (string.Equals(column.Name, columnName, StringComparison.OrdinalIgnoreCase))
+            {
+                return MapSqlTypeToClr(column.SqlType);
+            }
+        }
+
+        return typeof(object);
+    }
+
+    private static Type MapSqlTypeToClr(string? sqlType)
+    {
+        if (string.IsNullOrWhiteSpace(sqlType))
+        {
+            return typeof(object);
+        }
+
+        string name = sqlType.Trim();
+        int paren = name.IndexOf('(', StringComparison.Ordinal);
+        if (paren >= 0)
+        {
+            name = name[..paren];
+        }
+
+        name = name.Trim().Trim('[', ']').ToLowerInvariant();
+
+        return name switch
+        {
+            "bit" => typeof(bool),
+            "tinyint" => typeof(byte),
+            "smallint" => typeof(short),
+            "int" => typeof(int),
+            "bigint" => typeof(long),
+            "decimal" or "numeric" or "money" or "smallmoney" => typeof(decimal),
+            "float" => typeof(double),
+            "real" => typeof(float),
+            "date" or "datetime" or "datetime2" => typeof(DateTime),
+            "datetimeoffset" => typeof(DateTimeOffset),
+            "time" => typeof(TimeSpan),
+            "uniqueidentifier" => typeof(Guid),
+            "char" or "varchar" or "nchar" or "nvarchar" or "text" or "ntext" or "xml" => typeof(string),
+            "binary" or "varbinary" or "image" => typeof(byte[]),
+            _ => typeof(object)
+        };
+    }
+
+    /// <summary>
+    /// XML datatype overrides can disagree with SharePoint's runtime value
+    /// types (e.g. a string "7" for an [int] column). Convert when the value
+    /// can be converted safely; otherwise return it unchanged and let
+    /// SqlBulkCopy/SQL surface the error, as before typed reporting.
+    /// </summary>
+    private static object? CoerceValue(object? value, Type targetType)
+    {
+        if (value is null or DBNull || targetType == typeof(object) || targetType.IsInstanceOfType(value))
+        {
+            return value;
+        }
+
+        try
+        {
+            if (targetType == typeof(string))
+            {
+                return Convert.ToString(value, CultureInfo.InvariantCulture) ?? value;
+            }
+
+            if (targetType == typeof(Guid))
+            {
+                return value is string text && Guid.TryParse(text, out Guid parsed) ? parsed : value;
+            }
+
+            if (targetType.IsPrimitive || targetType == typeof(DateTime) || targetType == typeof(DateTimeOffset))
+            {
+                return Convert.ChangeType(value, targetType, CultureInfo.InvariantCulture) ?? value;
+            }
+        }
+        catch (Exception ex) when (ex is FormatException or InvalidCastException or OverflowException or NotSupportedException)
+        {
+            return value;
+        }
+
+        return value;
+    }
 
     public bool IsDBNull(int i) => _values[i] is null or DBNull;
 

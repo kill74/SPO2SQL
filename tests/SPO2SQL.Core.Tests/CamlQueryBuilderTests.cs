@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using FluentAssertions;
 using SPO2SQL.SharePoint;
 using Xunit;
@@ -122,5 +123,49 @@ public class CamlQueryBuilderTests
         var result = CamlQueryBuilder.BuildLimitedQuery(where, 100);
 
         result.Should().Contain("<RowLimit>100</RowLimit>");
+    }
+
+    [Fact]
+    public void BuildDateRangeQuery_WithRowLimitAndViewFields_EmitsPagingAndProjection()
+    {
+        var from = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        var result = CamlQueryBuilder.BuildDateRangeQuery(
+            "Modified", from, from.AddDays(1), rowLimit: 250, viewFields: ["Title", "Amount", "Title"]);
+
+        result.Should().Contain("<RowLimit>250</RowLimit>")
+              .And.Contain("<ViewFields>")
+              .And.Contain("<FieldRef Name='Title' />")
+              .And.Contain("<FieldRef Name='Amount' />");
+        Regex.Count(result, Regex.Escape("<FieldRef Name='Title' />")).Should().Be(1);
+    }
+
+    [Fact]
+    public void BuildDateRangeQuery_WithNonPositiveRowLimit_ThrowsArgumentException()
+    {
+        var from = DateTime.UtcNow;
+
+        var act = () => CamlQueryBuilder.BuildDateRangeQuery("Modified", from, from.AddDays(1), rowLimit: 0);
+
+        act.Should().Throw<ArgumentException>().WithParameterName("rowLimit");
+    }
+
+    [Fact]
+    public void BuildAllItemsQuery_WithViewFields_ReturnsRowLimitAndProjection()
+    {
+        var result = CamlQueryBuilder.BuildAllItemsQuery(500, ["Title", "Amount"]);
+
+        result.Should().Contain("<View>")
+              .And.Contain("<ViewFields>")
+              .And.Contain("<FieldRef Name='Title' />")
+              .And.Contain("<RowLimit>500</RowLimit>");
+    }
+
+    [Fact]
+    public void BuildAllItemsQuery_WithNonPositiveRowLimit_ThrowsArgumentException()
+    {
+        var act = () => CamlQueryBuilder.BuildAllItemsQuery(0);
+
+        act.Should().Throw<ArgumentException>().WithParameterName("rowLimit");
     }
 }

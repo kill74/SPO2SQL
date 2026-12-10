@@ -31,4 +31,28 @@ public class SyncExitCodeTests
 
         exitCode.Value.Should().Be(1);
     }
+
+    [Theory]
+    [InlineData(SyncExitCode.ConfigurationFailure, 2)]
+    [InlineData(SyncExitCode.HealthCheckFailure, 3)]
+    [InlineData(SyncExitCode.PartialFailure, 4)]
+    public void Fail_WithSpecificCode_SetsThatCode(int code, int expected)
+    {
+        var exitCode = new SyncExitCode();
+
+        exitCode.Fail(code);
+
+        exitCode.Value.Should().Be(expected);
+    }
+
+    [Fact]
+    public void Fail_FirstCodeWins()
+    {
+        var exitCode = new SyncExitCode();
+
+        exitCode.Fail(SyncExitCode.PartialFailure);
+        exitCode.Fail(SyncExitCode.GenericFailure);
+
+        exitCode.Value.Should().Be(SyncExitCode.PartialFailure);
+    }
 }

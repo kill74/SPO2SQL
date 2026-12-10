@@ -10,7 +10,7 @@ and no longer describe the codebase.
 
 | Original phase | Outcome |
 | --- | --- |
-| Foundation & infrastructure | Completed: .NET 8 host, DI, options, multi-source configuration |
+| Foundation & infrastructure | Completed: .NET 10 host, DI, options, multi-source configuration |
 | Core services modernization | Completed: async SharePoint/SQL/DQ pipeline, cancellation, paging |
 | Modern C# features | Completed: records, pattern matching, file-scoped namespaces, nullable enabled |
 | Architecture | Completed: `SyncSettings`, credential chain, health checks, retry policy |
@@ -35,5 +35,5 @@ values supplied through configuration/user secrets).
 
 - Username/password authentication is retained as a fallback and will not work in
   tenants that require interactive MFA. Use app-only authentication instead.
-- Metrics are logged per list; there is no metrics exporter yet.
+- OpenTelemetry metrics/traces ship via OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; console export is development-only and off by default.
 - `dotnet format` expects LF line endings, enforced for C# files in `.gitattributes`.

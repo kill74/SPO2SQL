@@ -55,11 +55,11 @@ public class HealthChecker
 
         ValidateSPOUserCredentials(spoUser, result);
 
-        await ValidateSharePointConnectivityAsync(spoUser, sharePointUrl, result, cancellationToken)
-            .ConfigureAwait(false);
-
-        await ValidateSqlConnectivityAsync(sqlConnectionString, result, cancellationToken)
-            .ConfigureAwait(false);
+        // Independent checks: run concurrently. Result list mutation is
+        // serialised by AddError/AddWarning below.
+        Task sharePointCheck = ValidateSharePointConnectivityAsync(spoUser, sharePointUrl, result, cancellationToken);
+        Task sqlCheck = ValidateSqlConnectivityAsync(sqlConnectionString, result, cancellationToken);
+        await Task.WhenAll(sharePointCheck, sqlCheck).ConfigureAwait(false);
 
         result.IsHealthy = result.Errors.Count == 0;
 
@@ -85,6 +85,24 @@ public class HealthChecker
         }
     }
 
+    // The connectivity checks run concurrently and both append to the result;
+    // List<T> is not thread-safe, so serialise mutation per list.
+    private static void AddError(HealthCheckResult result, string message)
+    {
+        lock (result.Errors)
+        {
+            result.Errors.Add(message);
+        }
+    }
+
+    private static void AddWarning(HealthCheckResult result, string message)
+    {
+        lock (result.Warnings)
+        {
+            result.Warnings.Add(message);
+        }
+    }
+
     private async Task ValidateSharePointConnectivityAsync(
         SPOUser spoUser,
         string sharePointUrl,
@@ -95,14 +113,14 @@ public class HealthChecker
         {
             if (string.IsNullOrWhiteSpace(sharePointUrl))
             {
-                result.Errors.Add("SharePoint URL is not configured.");
+                AddError(result, "SharePoint URL is not configured.");
                 return;
             }
 
             if (!sharePointUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
                 !sharePointUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
             {
-                result.Errors.Add("SharePoint URL must start with http:// or https://");
+                AddError(result, "SharePoint URL must start with http:// or https://");
                 return;
             }
 
@@ -122,12 +140,12 @@ public class HealthChecker
             }
             catch (Exception ex)
             {
-                result.Errors.Add($"SharePoint connection failed: {ex.Message}");
+                AddError(result, $"SharePoint connection failed: {ex.Message}");
             }
         }
         catch (Exception ex)
         {
-            result.Errors.Add($"SharePoint validation error: {ex.Message}");
+            AddError(result, $"SharePoint validation error: {ex.Message}");
         }
     }
 
@@ -140,7 +158,7 @@ public class HealthChecker
         {
             if (string.IsNullOrWhiteSpace(sqlConnectionString))
             {
-                result.Warnings.Add("SQL connection string is empty. SQL operations will fail if attempted.");
+                AddWarning(result, "SQL connection string is empty. SQL operations will fail if attempted.");
                 return;
             }
 
@@ -154,11 +172,11 @@ public class HealthChecker
         }
         catch (SqlException sqlEx)
         {
-            result.Errors.Add($"SQL connectivity failed: {sqlEx.Message}");
+            AddError(result, $"SQL connectivity failed: {sqlEx.Message}");
         }
         catch (Exception ex)
         {
-            result.Errors.Add($"SQL validation error: {ex.Message}");
+            AddError(result, $"SQL validation error: {ex.Message}");
         }
     }
 

@@ -1,4 +1,6 @@
 using System.ComponentModel.DataAnnotations;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 
 namespace SPO2SQL.Configuration;
 
@@ -68,11 +70,61 @@ public record SharePointOptions : IValidatableObject
                 [nameof(Username), nameof(TenantId), nameof(ClientId), nameof(CertificatePath)]);
         }
 
-        if (HasAppOnlyAuth && !File.Exists(CertificatePath))
+        if (HasAppOnlyAuth)
         {
-            yield return new ValidationResult(
-                $"The configured SharePoint certificate was not found: '{CertificatePath}'.",
+            if (!Guid.TryParse(TenantId, out _))
+            {
+                yield return new ValidationResult(
+                    "SharePoint TenantId must be a GUID.",
+                    [nameof(TenantId)]);
+            }
+
+            if (!Guid.TryParse(ClientId, out _))
+            {
+                yield return new ValidationResult(
+                    "SharePoint ClientId must be a GUID.",
+                    [nameof(ClientId)]);
+            }
+
+            if (!File.Exists(CertificatePath))
+            {
+                yield return new ValidationResult(
+                    $"The configured SharePoint certificate was not found: '{CertificatePath}'.",
+                    [nameof(CertificatePath)]);
+            }
+            else if (ValidateCertificate(CertificatePath, CertificatePassword) is ValidationResult certificateResult)
+            {
+                yield return certificateResult;
+            }
+        }
+    }
+
+    private static ValidationResult? ValidateCertificate(string certificatePath, string? certificatePassword)
+    {
+        X509Certificate2 certificate;
+        try
+        {
+            certificate = X509CertificateLoader.LoadPkcs12FromFile(
+                certificatePath,
+                string.IsNullOrWhiteSpace(certificatePassword) ? null : certificatePassword);
+        }
+        catch (Exception ex) when (ex is CryptographicException or IOException or UnauthorizedAccessException)
+        {
+            return new ValidationResult(
+                $"The configured SharePoint certificate could not be loaded: {ex.Message}",
                 [nameof(CertificatePath)]);
         }
+
+        using (certificate)
+        {
+            if (certificate.NotAfter.ToUniversalTime() < DateTime.UtcNow)
+            {
+                return new ValidationResult(
+                    $"The configured SharePoint certificate expired on {certificate.NotAfter:yyyy-MM-dd}.",
+                    [nameof(CertificatePath)]);
+            }
+        }
+
+        return null;
     }
 }

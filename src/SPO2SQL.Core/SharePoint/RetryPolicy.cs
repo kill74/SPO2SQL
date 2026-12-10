@@ -1,7 +1,9 @@
 using System;
+using System.Globalization;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Data.SqlClient;
 using Microsoft.SharePoint.Client;
 using SPO2SQL.Logging;
 
@@ -138,7 +140,11 @@ public class RetryPolicy
                     throw new InvalidOperationException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
                 }
 
-                int delayMs = CalculateBackoffDelay(attempt);
+                // Honour a Retry-After header from the server (SharePoint
+                // throttling) when present; capped at 5 minutes.
+                int delayMs = (int)Math.Min(
+                    GetRetryAfterDelay(ex)?.TotalMilliseconds ?? CalculateBackoffDelay(attempt),
+                    300_000);
                 Logger.LogWarning(
                     $"Transient error in '{operationName}': {ex.Message}. " +
                     $"Retrying in {delayMs}ms (attempt {attempt}/{_maxRetries})");
@@ -247,11 +253,41 @@ public class RetryPolicy
         throw new InvalidOperationException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.");
     }
 
+    /// <summary>
+    /// SQL Server / Azure SQL error numbers that are safe to retry: deadlock
+    /// victim (1205), command timeout (-2), Azure transient faults and
+    /// network errors. Data errors (truncation, constraint violations,
+    /// syntax) are deliberately excluded.
+    /// </summary>
+    internal static bool IsTransientSqlErrorNumber(int number) => number is
+        1205 or -2 or
+        40501 or 40613 or 40197 or 10928 or 10929 or
+        49918 or 49919 or 49920 or
+        10053 or 10054 or 10060;
+
     public static bool IsTransientError(Exception ex)
     {
         if (ex == null)
         {
             return false;
+        }
+
+        if (ex is SqlException sqlEx)
+        {
+            return sqlEx.Errors.Cast<SqlError>().Any(error => IsTransientSqlErrorNumber(error.Number));
+        }
+
+        // Plain HTTP clients (e.g. the Graph spike reader): throttling and
+        // gateway statuses are transient by definition. GetRetryAfterDelay
+        // only reads WebException headers, so RetryPolicy callers using
+        // HttpClient rely on the exponential backoff here.
+        if (ex is HttpRequestException httpEx &&
+            httpEx.StatusCode is HttpStatusCode.TooManyRequests
+                or HttpStatusCode.ServiceUnavailable
+                or HttpStatusCode.RequestTimeout
+                or HttpStatusCode.GatewayTimeout)
+        {
+            return true;
         }
 
         if (ex is ServerException serverEx)
@@ -312,6 +348,52 @@ public class RetryPolicy
                    (int)response.StatusCode == 429;
         }
         return false;
+    }
+
+    /// <summary>
+    /// Parses a Retry-After header value (delta-seconds or HTTP-date) into a
+    /// delay relative to <paramref name="now"/>. Returns null when the value
+    /// is missing, malformed, negative, or already in the past.
+    /// </summary>
+    internal static TimeSpan? ParseRetryAfter(string? headerValue, DateTimeOffset now)
+    {
+        if (string.IsNullOrWhiteSpace(headerValue))
+        {
+            return null;
+        }
+
+        string value = headerValue.Trim();
+
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int seconds))
+        {
+            return seconds >= 0 ? TimeSpan.FromSeconds(seconds) : null;
+        }
+
+        if (DateTimeOffset.TryParse(
+                value,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out DateTimeOffset retryAt))
+        {
+            TimeSpan delay = retryAt - now;
+            return delay > TimeSpan.Zero ? delay : null;
+        }
+
+        return null;
+    }
+
+    private static TimeSpan? GetRetryAfterDelay(Exception ex)
+    {
+        for (Exception? current = ex; current != null; current = current.InnerException)
+        {
+            if (current is WebException webException &&
+                webException.Response?.Headers["Retry-After"] is string header)
+            {
+                return ParseRetryAfter(header, DateTimeOffset.UtcNow);
+            }
+        }
+
+        return null;
     }
 
     private int CalculateBackoffDelay(int attempt)

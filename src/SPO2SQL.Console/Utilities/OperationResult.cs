@@ -136,7 +136,7 @@ public static class OperationResultCollectionExtensions
 
         return resultList switch
         {
-        [] => OperationResult<IReadOnlyList<T>>.Success(Array.Empty<T>()),
+            [] => OperationResult<IReadOnlyList<T>>.Success(Array.Empty<T>()),
 
             var list when list.All(r => r is OperationResult<T>.SuccessResult) =>
                 OperationResult<IReadOnlyList<T>>.Success(
@@ -224,7 +224,7 @@ public abstract record ValidationResult
         results ??= [];
         return results switch
         {
-        [] => Valid(),
+            [] => Valid(),
             var r when r.All(v => v is ValidResult) => Valid(),
             var r => Invalid(r.OfType<InvalidResult>()
                               .SelectMany(i => i.Errors)

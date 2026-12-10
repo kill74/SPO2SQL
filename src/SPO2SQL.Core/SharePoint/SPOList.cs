@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Microsoft.SharePoint.Client;
 using SPO2SQL.Logging;
@@ -13,9 +14,12 @@ public class SPOList : Context
     private static readonly string[] s_nullArray = ["NULL"];
 
     private List? _list;
+    private string? _camlQueryViewXml;
+    private RetryPolicy? _retryPolicy;
 
     /// <summary>
-    /// Number of SharePoint items requested per page. Bound to Sql:BatchSize.
+    /// Number of SharePoint items requested per page. Bound to
+    /// Sql:SharePointPageSize (falling back to Sql:BatchSize).
     /// </summary>
     public int PageSize { get; set; } = 500;
 
@@ -30,47 +34,124 @@ public class SPOList : Context
 
     public string? CAMLQuery { get; set; }
 
+    /// <summary>
+    /// Internal field names the caller actually consumes (e.g. the mapped SQL
+    /// columns). When set, paging requests only these fields via CAML
+    /// ViewFields — intersected with the list's real fields before use, so a
+    /// stale name in configuration cannot break the read. Null = all fields.
+    /// </summary>
+    public IReadOnlyList<string>? RequestedFieldInternalNames { get; set; }
+
+    /// <summary>
+    /// When set (and <see cref="CAMLQuery"/> is empty), read only items whose
+    /// Modified falls in this inclusive UTC range instead of the whole list.
+    /// </summary>
+    public DateTime? IncrementalFromUtc { get; set; }
+
+    public DateTime? IncrementalToUtc { get; set; }
+
+    /// <summary>Retries per SharePoint page request before giving up on the page.</summary>
+    public int MaxRetries { get; set; } = 3;
+
+    public int InitialRetryDelayMs { get; set; } = 1000;
+
+    /// <summary>
+    /// Loads the list object and its fields and prepares the paging query.
+    /// Call this before <see cref="ReadPagesAsync"/> (or <see cref="BuildAsync"/>).
+    /// </summary>
+    public async Task LoadListMetadataAsync(CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(Name))
+        {
+            throw new InvalidOperationException("List 'Name' property must be set before calling BuildAsync()");
+        }
+
+        Logger.Log(2, $"Building list '{Name}' from site '{Site}'");
+
+        if (web == null)
+        {
+            await BuildContextAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        _list = (web ?? throw new InvalidOperationException("SharePoint context is not initialized."))
+            .Lists.GetByTitle(Name);
+        Fields = _list.Fields;
+
+        // Retry per request (not per whole-list build): a transient failure
+        // on page N must not re-read pages 0..N-1.
+        _retryPolicy = new RetryPolicy(MaxRetries, InitialRetryDelayMs);
+
+        await _retryPolicy.ExecuteWithRetryAsync(
+            async () =>
+            {
+                Ctx.Load(_list);
+                Ctx.Load(Fields);
+                await ExecuteQueryAsync(cancellationToken).ConfigureAwait(false);
+            },
+            cancellationToken,
+            $"Load list '{Name}' metadata").ConfigureAwait(false);
+
+        // Fields are known now, so the paging query can be restricted to
+        // the fields the caller consumes (see BuildCamlQuery). Only the XML
+        // is retained: each enumeration builds a fresh CamlQuery so a retry
+        // of the whole read restarts from the first page instead of resuming
+        // mid-list.
+        _camlQueryViewXml = BuildCamlQuery().ViewXml;
+    }
+
+    /// <summary>
+    /// Streams the list one page at a time. Each enumeration starts again
+    /// from the first page. Requires <see cref="LoadListMetadataAsync"/> first.
+    /// </summary>
+    public async IAsyncEnumerable<List<ListItem>> ReadPagesAsync(
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        if (_list == null || _camlQueryViewXml == null || _retryPolicy == null)
+        {
+            throw new InvalidOperationException(
+                "LoadListMetadataAsync must complete before ReadPagesAsync.");
+        }
+
+        var camlQuery = new CamlQuery { ViewXml = _camlQueryViewXml };
+
+        do
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            ListItemCollection page = _list.GetItems(camlQuery);
+
+            await _retryPolicy.ExecuteWithRetryAsync(
+                async () =>
+                {
+                    Ctx.Load(page);
+                    await ExecuteQueryAsync(cancellationToken).ConfigureAwait(false);
+                },
+                cancellationToken,
+                $"Load page of list '{Name}'").ConfigureAwait(false);
+
+            camlQuery.ListItemCollectionPosition = page.ListItemCollectionPosition;
+
+            yield return new List<ListItem>(page);
+        }
+        while (camlQuery.ListItemCollectionPosition != null);
+    }
+
+    /// <summary>
+    /// Loads every item into <see cref="ItemCollection"/>. Retained for
+    /// callers that need random access; the sync pipeline streams via
+    /// <see cref="ReadPagesAsync"/> instead to bound memory on large lists.
+    /// </summary>
     public async Task BuildAsync(CancellationToken cancellationToken = default)
     {
         try
         {
-            if (string.IsNullOrWhiteSpace(Name))
-            {
-                throw new InvalidOperationException("List 'Name' property must be set before calling BuildAsync()");
-            }
-
-            Logger.Log(2, $"Building list '{Name}' from site '{Site}'");
-
-            if (web == null)
-            {
-                await BuildContextAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            CamlQuery camlQuery = string.IsNullOrEmpty(CAMLQuery)
-                ? CamlQuery.CreateAllItemsQuery(PageSize)
-                : new CamlQuery { ViewXml = CAMLQuery };
-
-            _list = (web ?? throw new InvalidOperationException("SharePoint context is not initialized."))
-                .Lists.GetByTitle(Name);
-            Fields = _list.Fields;
-
-            Ctx.Load(_list);
-            Ctx.Load(Fields);
-            await ExecuteQueryAsync(cancellationToken).ConfigureAwait(false);
+            await LoadListMetadataAsync(cancellationToken).ConfigureAwait(false);
 
             var items = new List<ListItem>();
-            do
+            await foreach (List<ListItem> page in ReadPagesAsync(cancellationToken).ConfigureAwait(false))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                ListItemCollection page = _list.GetItems(camlQuery);
-                Ctx.Load(page);
-                await ExecuteQueryAsync(cancellationToken).ConfigureAwait(false);
-
                 items.AddRange(page);
-                camlQuery.ListItemCollectionPosition = page.ListItemCollectionPosition;
             }
-            while (camlQuery.ListItemCollectionPosition != null);
 
             ItemCollection = items;
 
@@ -81,6 +162,68 @@ public class SPOList : Context
             Logger.LogError($"Failed to build list '{Name}'", ex);
             throw;
         }
+    }
+
+    private CamlQuery BuildCamlQuery()
+    {
+        if (!string.IsNullOrEmpty(CAMLQuery))
+        {
+            return new CamlQuery { ViewXml = CAMLQuery };
+        }
+
+        IReadOnlyList<string>? viewFields = GetEffectiveViewFields();
+
+        if (IncrementalFromUtc.HasValue)
+        {
+            return new CamlQuery
+            {
+                ViewXml = CamlQueryBuilder.BuildDateRangeQuery(
+                    "Modified",
+                    IncrementalFromUtc.Value,
+                    IncrementalToUtc ?? DateTime.UtcNow,
+                    PageSize,
+                    viewFields)
+            };
+        }
+
+        return viewFields != null
+            ? new CamlQuery { ViewXml = CamlQueryBuilder.BuildAllItemsQuery(PageSize, viewFields) }
+            : CamlQuery.CreateAllItemsQuery(PageSize);
+    }
+
+    /// <summary>
+    /// Requested fields intersected with the list's actual fields (using the
+    /// field's real internal name). Returns null — meaning "fetch all fields" —
+    /// when nothing was requested or no requested name matches a real field,
+    /// so stale configuration degrades to the previous behaviour instead of
+    /// failing the read.
+    /// </summary>
+    private List<string>? GetEffectiveViewFields()
+    {
+        if (RequestedFieldInternalNames == null || RequestedFieldInternalNames.Count == 0)
+        {
+            return null;
+        }
+
+        var actual = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Field field in Fields)
+        {
+            actual[field.InternalName] = field.InternalName;
+        }
+
+        var effective = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string requested in RequestedFieldInternalNames)
+        {
+            if (!string.IsNullOrWhiteSpace(requested) &&
+                actual.TryGetValue(requested, out string? actualName) &&
+                seen.Add(actualName))
+            {
+                effective.Add(actualName);
+            }
+        }
+
+        return effective.Count > 0 ? effective : null;
     }
 
     public ListItem GetItemById(int id) =>
