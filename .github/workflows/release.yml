@@ -52,7 +52,7 @@ jobs:
           zip -r ../../spo2sql-${{ matrix.rid }}.zip . -x '*.pdb'
 
       - name: Upload bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: spo2sql-${{ matrix.rid }}
           path: spo2sql-${{ matrix.rid }}.zip
