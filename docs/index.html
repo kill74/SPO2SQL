@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="SPO2SQL — a .NET 8 console service that replicates SharePoint Online list data into SQL Server.">
+  <meta name="description" content="SPO2SQL — a .NET 10 console service that replicates SharePoint Online list data into SQL Server.">
   <meta name="color-scheme" content="dark light">
   <title>SPO2SQL — SharePoint Online to SQL Server sync</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%235eead4'/%3E%3Ctext x='16' y='22' font-size='15' font-weight='bold' text-anchor='middle' fill='%2305121b' font-family='Arial'%3ES2%3C/text%3E%3C/svg%3E">
@@ -43,7 +43,7 @@
     <section class="hero" id="top">
       <div class="wrap hero-inner">
         <div class="hero-copy">
-          <p class="eyebrow"><span class="dot"></span> v2.0 &middot; .NET 8 &middot; MIT licensed</p>
+          <p class="eyebrow"><span class="dot"></span> v2.1 &middot; .NET 10 &middot; MIT licensed</p>
           <h1>SharePoint Online,<br><span class="gradient-text">replicated to SQL Server.</span></h1>
           <p class="lede">
             An unattended console service that syncs SharePoint list data into SQL Server tables &mdash;
@@ -55,7 +55,7 @@
             <a class="button button-ghost" href="https://github.com/kill74/SPO2SQL" target="_blank" rel="noopener">View source</a>
           </div>
           <dl class="hero-stats">
-            <div><dt>Runtime</dt><dd>.NET 8</dd></div>
+            <div><dt>Runtime</dt><dd>.NET 10</dd></div>
             <div><dt>Writes</dt><dd>SqlBulkCopy</dd></div>
             <div><dt>Lists</dt><dd>Parallel</dd></div>
             <div><dt>Auth</dt><dd>App-only</dd></div>
@@ -116,7 +116,7 @@
           <article class="card">
             <div class="card-icon" aria-hidden="true">▤</div>
             <h3>Transactional bulk writes</h3>
-            <p>Data is read and transformed before a SQL transaction opens, then streamed with <code>SqlBulkCopy</code> &mdash; a constant number of round trips.</p>
+            <p>Pages stream into a staging table inside one SQL transaction per list via <code>SqlBulkCopy</code>, then a set-based upsert and the checkpoint commit together &mdash; a constant number of round trips.</p>
           </article>
           <article class="card">
             <div class="card-icon" aria-hidden="true">∥</div>
@@ -163,7 +163,7 @@
             <h3>Read path</h3>
             <ul>
               <li>MSAL token acquisition, cached per site</li>
-              <li>CSOM paged reads (<code>BatchSize</code> per page)</li>
+              <li>CSOM paged reads (mapped fields only, streamed page-by-page)</li>
               <li>Cancellation-aware retry with jitter</li>
               <li>Forward-only reader streams rows to SQL</li>
             </ul>
@@ -186,7 +186,7 @@
   SPO2SQL.Core/
     Configuration/     SyncSettings passed through the pipeline
     Security/          Credential provider chain
-    SharePoint/        Auth, paged reads, retry, CAML, DQ
+    SharePoint/        Auth, paged reads, retry, CAML, Graph spike
     SqlServer/         Table management and transactional transfer
     XmlConfig/         Legacy list/column mapping reader
 tests/                 xUnit unit tests
@@ -201,7 +201,7 @@ docs/                  Configuration, security, performance notes</code></pre>
         <div class="section-head">
           <p class="eyebrow">Get running</p>
           <h2>Quick start</h2>
-          <p class="section-sub">Requires the .NET 8 SDK, SharePoint Online access and SQL Server rights to create and alter tables.</p>
+          <p class="section-sub">Requires the .NET 10 SDK, SharePoint Online access and SQL Server rights to create and alter tables.</p>
         </div>
 
         <ol class="steps">
@@ -232,7 +232,7 @@ export SPO2SQL_Sql__ConnectionString="Server=...;Encrypt=true;TrustServerCertifi
             <div>
               <h3>Run the sync</h3>
               <div class="code-block"><button class="copy-button" type="button" aria-label="Copy command">Copy</button><pre><code>dotnet run --project src/SPO2SQL.Console/SPO2SQL.Console.csproj</code></pre></div>
-              <p><code>Application:DailyMode</code> selects incremental (<code>true</code>) or full current-time (<code>false</code>) mode. Exit code <code>0</code> means success, <code>1</code> indicates validation, health-check or sync failure.</p>
+              <p><code>Application:DailyMode</code> selects incremental (<code>true</code>) or full current-time (<code>false</code>) mode. Exit codes: <code>0</code> success, <code>2</code> configuration invalid, <code>3</code> health-check failure, <code>4</code> partial failure. Pre-flight with <code>--validate-only</code> (no writes).</p>
             </div>
           </li>
         </ol>
@@ -257,7 +257,8 @@ export SPO2SQL_Sql__ConnectionString="Server=...;Encrypt=true;TrustServerCertifi
                 <tbody>
                   <tr><td><code>Application:DailyMode</code></td><td><code>true</code></td><td>Incremental sync using the UTC watermark</td></tr>
                   <tr><td><code>Application:MaxParallelLists</code></td><td><code>8</code></td><td>Concurrent list synchronization</td></tr>
-                  <tr><td><code>Sql:BatchSize</code></td><td><code>500</code></td><td>SharePoint page size and bulk-copy batch size</td></tr>
+                  <tr><td><code>Sql:SharePointPageSize</code></td><td><code>500</code></td><td>Items per SharePoint page (falls back to <code>Sql:BatchSize</code>)</td></tr>
+                  <tr><td><code>Sql:SqlBulkCopyBatchSize</code></td><td><code>500</code></td><td>Rows per staging bulk-copy batch (falls back to <code>Sql:BatchSize</code>)</td></tr>
                   <tr><td><code>Sql:CommandTimeoutSeconds</code></td><td><code>300</code></td><td>SQL command and bulk-copy timeout</td></tr>
                   <tr><td><code>Sql:EnforceEncryption</code></td><td><code>true</code></td><td>Requires <code>Encrypt=true</code>, <code>TrustServerCertificate=false</code></td></tr>
                   <tr><td><code>SharePoint:MaxRetries</code></td><td><code>3</code></td><td>Transient-failure retry count</td></tr>
@@ -324,7 +325,7 @@ export SPO2SQL_Sql__ConnectionString="Server=...;Encrypt=true;TrustServerCertifi
               once per field per row. That costs more than the work it replaces. WinRT/C++/CLI are also Windows-only.
               Profile with <code>dotnet-trace</code> before considering a native hot path.
             </p>
-            <a class="inline-link" href="https://github.com/kill74/SPO2SQL/blob/master/docs/PERFORMANCE.md" target="_blank" rel="noopener">Read the performance notes →</a>
+            <a class="inline-link" href="PERFORMANCE.html">Read the performance notes →</a>
           </div>
         </div>
       </div>
@@ -346,31 +347,31 @@ export SPO2SQL_Sql__ConnectionString="Server=...;Encrypt=true;TrustServerCertifi
             <span>Capabilities, architecture, run and configuration reference.</span>
             <span class="link-arrow" aria-hidden="true">↗</span>
           </a>
-          <a class="link-card" href="https://github.com/kill74/SPO2SQL/blob/master/docs/Configuration/README.md" target="_blank" rel="noopener">
+          <a class="link-card" href="Configuration/">
             <span class="link-kind">Configuration</span>
             <strong>List &amp; column mappings</strong>
             <span>Legacy XML mapping format and migration guidance.</span>
             <span class="link-arrow" aria-hidden="true">↗</span>
           </a>
-          <a class="link-card" href="https://github.com/kill74/SPO2SQL/blob/master/docs/SECURITY.md" target="_blank" rel="noopener">
+          <a class="link-card" href="SECURITY.html">
             <span class="link-kind">Security</span>
             <strong>Secrets &amp; deployment</strong>
             <span>Credential management, encryption, rotation and checklist.</span>
             <span class="link-arrow" aria-hidden="true">↗</span>
           </a>
-          <a class="link-card" href="https://github.com/kill74/SPO2SQL/blob/master/docs/MODERNIZATION.md" target="_blank" rel="noopener">
-            <span class="link-kind">Modernization</span>
-            <strong>Architecture guide</strong>
-            <span>How the .NET 8 rewrite is structured and configured.</span>
+          <a class="link-card" href="OPERATIONS.html">
+            <span class="link-kind">Runbook</span>
+            <strong>Operations &amp; monitoring</strong>
+            <span>Deployment, exit codes, checkpoint-freshness alerts, rollback.</span>
             <span class="link-arrow" aria-hidden="true">↗</span>
           </a>
-          <a class="link-card" href="https://github.com/kill74/SPO2SQL/blob/master/docs/PROGRESS.md" target="_blank" rel="noopener">
-            <span class="link-kind">Status</span>
-            <strong>What's done</strong>
-            <span>Implementation status and remaining work.</span>
+          <a class="link-card" href="GRAPH-SPIKE.html">
+            <span class="link-kind">Spike</span>
+            <strong>Microsoft Graph evaluation</strong>
+            <span>Prototype reader, delta queries, benchmark and rollout plan.</span>
             <span class="link-arrow" aria-hidden="true">↗</span>
           </a>
-          <a class="link-card" href="https://github.com/kill74/SPO2SQL/blob/master/docs/PERFORMANCE.md" target="_blank" rel="noopener">
+          <a class="link-card" href="PERFORMANCE.html">
             <span class="link-kind">Performance</span>
             <strong>Tuning notes</strong>
             <span>Applied optimizations and further knobs.</span>
@@ -392,7 +393,7 @@ export SPO2SQL_Sql__ConnectionString="Server=...;Encrypt=true;TrustServerCertifi
         <a href="https://github.com/kill74/SPO2SQL/issues" target="_blank" rel="noopener">Issues</a>
         <a href="https://github.com/kill74/SPO2SQL/blob/master/LICENSE" target="_blank" rel="noopener">MIT License</a>
       </div>
-      <p class="footer-note">Built with .NET 8. Docs deployed with GitHub Actions.</p>
+      <p class="footer-note">Built with .NET 10. Docs deployed with GitHub Actions.</p>
     </div>
   </footer>
 </body>
