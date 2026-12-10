@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading;
 using Microsoft.SharePoint.Client;
 using SPO2SQL.Logging;
 
@@ -16,6 +17,7 @@ public class SPOList : Context
     private List? _list;
     private string? _camlQueryViewXml;
     private RetryPolicy? _retryPolicy;
+    private int _pageEnumerationActive;
 
     /// <summary>
     /// Number of SharePoint items requested per page. Bound to
@@ -32,6 +34,11 @@ public class SPOList : Context
 
     public FieldCollection Fields { get; set; } = null!;
 
+    /// <summary>
+    /// Fully custom CAML. When set, it bypasses the generated query (and its
+    /// ViewFields projection, RowLimit and stable ID ordering), so the caller
+    /// is responsible for paging-compatible ordering and a RowLimit.
+    /// </summary>
     public string? CAMLQuery { get; set; }
 
     /// <summary>
@@ -81,13 +88,12 @@ public class SPOList : Context
         // on page N must not re-read pages 0..N-1.
         _retryPolicy = new RetryPolicy(MaxRetries, InitialRetryDelayMs);
 
+        // Queue the loads once; retries re-execute the same pending batch
+        // instead of queueing duplicate Load actions on every attempt.
+        Ctx.Load(_list);
+        Ctx.Load(Fields);
         await _retryPolicy.ExecuteWithRetryAsync(
-            async () =>
-            {
-                Ctx.Load(_list);
-                Ctx.Load(Fields);
-                await ExecuteQueryAsync(cancellationToken).ConfigureAwait(false);
-            },
+            () => ExecuteQueryAsync(cancellationToken),
             cancellationToken,
             $"Load list '{Name}' metadata").ConfigureAwait(false);
 
@@ -112,28 +118,47 @@ public class SPOList : Context
                 "LoadListMetadataAsync must complete before ReadPagesAsync.");
         }
 
-        var camlQuery = new CamlQuery { ViewXml = _camlQueryViewXml };
-
-        do
+        if (Interlocked.Exchange(ref _pageEnumerationActive, 1) != 0)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            ListItemCollection page = _list.GetItems(camlQuery);
-
-            await _retryPolicy.ExecuteWithRetryAsync(
-                async () =>
-                {
-                    Ctx.Load(page);
-                    await ExecuteQueryAsync(cancellationToken).ConfigureAwait(false);
-                },
-                cancellationToken,
-                $"Load page of list '{Name}'").ConfigureAwait(false);
-
-            camlQuery.ListItemCollectionPosition = page.ListItemCollectionPosition;
-
-            yield return new List<ListItem>(page);
+            throw new InvalidOperationException(
+                $"List '{Name}' already has an active page enumeration; concurrent enumerations would interleave loads on one CSOM context.");
         }
-        while (camlQuery.ListItemCollectionPosition != null);
+
+        try
+        {
+            var camlQuery = new CamlQuery { ViewXml = _camlQueryViewXml };
+            string? lastPosition = null;
+
+            do
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                ListItemCollection page = _list.GetItems(camlQuery);
+
+                Ctx.Load(page);
+                await _retryPolicy.ExecuteWithRetryAsync(
+                    () => ExecuteQueryAsync(cancellationToken),
+                    cancellationToken,
+                    $"Load page of list '{Name}'").ConfigureAwait(false);
+
+                string? position = page.ListItemCollectionPosition?.PagingInfo;
+                if (position != null && string.Equals(position, lastPosition, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        $"SharePoint paging for list '{Name}' returned the same position twice; aborting to avoid an infinite read loop.");
+                }
+
+                lastPosition = position;
+                camlQuery.ListItemCollectionPosition = page.ListItemCollectionPosition;
+
+                yield return new List<ListItem>(page);
+            }
+            while (camlQuery.ListItemCollectionPosition != null);
+        }
+        finally
+        {
+            Volatile.Write(ref _pageEnumerationActive, 0);
+        }
     }
 
     /// <summary>
@@ -229,42 +254,6 @@ public class SPOList : Context
     public ListItem GetItemById(int id) =>
         ItemCollection.FirstOrDefault(item => item.Id == id)
         ?? throw new InvalidOperationException($"Item with ID {id} was not loaded from list '{Name}'.");
-
-    public async Task UpdateAsync(CancellationToken cancellationToken = default)
-    {
-        try
-        {
-            Logger.Log(2, $"Updating list '{Name}'");
-            await ExecuteQueryAsync(cancellationToken).ConfigureAwait(false);
-            await BuildAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError($"Failed to update list '{Name}'", ex);
-            throw;
-        }
-    }
-
-    public ListItem AddItem()
-    {
-        try
-        {
-            if (_list == null)
-            {
-                throw new InvalidOperationException($"List '{Name}' has not been built. Call BuildAsync() first.");
-            }
-
-            ListItem listItem = _list.AddItem(new ListItemCreationInformation());
-            listItem.Update();
-            Logger.LogDebug($"Added new item to list '{Name}'");
-            return listItem;
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError($"Failed to add item to list '{Name}'", ex);
-            throw;
-        }
-    }
 
     public void PrintItemProperties(ListItem item)
     {

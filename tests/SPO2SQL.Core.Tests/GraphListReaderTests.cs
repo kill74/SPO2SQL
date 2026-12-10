@@ -218,6 +218,78 @@ public class GraphListReaderTests
     }
 
     [Fact]
+    public async Task ReadPages_WithDelta_SkipsTombstoneItems()
+    {
+        var handler = new FakeHandler();
+        EnqueueResolution(handler);
+        handler.Enqueue("""
+            {
+              "value": [
+                { "id": "graph-guid-1", "fields": { "Id": 42, "Title": "Kept" } },
+                { "id": "graph-guid-2", "deleted": { "state": "deleted" } }
+              ],
+              "@microsoft.graph.deltaLink": "https://graph.microsoft.com/v1.0/sites/site-1/lists/list-1/items/delta?$deltatoken=xyz"
+            }
+            """);
+
+        GraphListReader reader = CreateReader(handler, useDelta: true);
+        List<IReadOnlyList<ISyncItem>> pages = await CollectAsync(reader);
+
+        pages.Should().ContainSingle();
+        pages[0].Should().ContainSingle(item => item.Id == 42);
+    }
+
+    [Fact]
+    public async Task ReadPages_WithExpiredDeltaToken_ResyncsOnce()
+    {
+        const string expiredLink =
+            "https://graph.microsoft.com/v1.0/sites/site-1/lists/list-1/items/delta?$deltatoken=expired";
+
+        var handler = new FakeHandler();
+        EnqueueResolution(handler);
+        handler.Enqueue("{}", HttpStatusCode.Gone);
+        handler.Enqueue("""
+            {
+              "value": [
+                { "id": "graph-guid-1", "fields": { "Id": 42, "Title": "Resynced" } }
+              ],
+              "@microsoft.graph.deltaLink": "https://graph.microsoft.com/v1.0/sites/site-1/lists/list-1/items/delta?$deltatoken=fresh"
+            }
+            """);
+
+        GraphListReader reader = CreateReader(handler, useDelta: true, initialDeltaLink: expiredLink);
+        List<IReadOnlyList<ISyncItem>> pages = await CollectAsync(reader);
+
+        pages[0][0]["Title"].Should().Be("Resynced");
+        handler.Requests[2].Url.Should().Be(expiredLink);
+        handler.Requests[3].Url.Should().Contain("/items/delta?");
+        reader.DeltaLink.Should().EndWith("$deltatoken=fresh");
+    }
+
+    [Fact]
+    public async Task ReadPages_WithNonIntegerLookupId_Throws()
+    {
+        var handler = new FakeHandler();
+        EnqueueResolution(handler);
+        handler.Enqueue("""
+            {
+              "value": [
+                {
+                  "id": "graph-guid-1",
+                  "fields": { "Id": 42, "Owner": { "id": "not-an-int", "lookupValue": "Ana" } }
+                }
+              ]
+            }
+            """);
+
+        GraphListReader reader = CreateReader(handler);
+
+        Func<Task> act = async () => await CollectAsync(reader);
+        await act.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*non-integer id*");
+    }
+
+    [Fact]
     public void GetSharePointScope_DerivesHostScope()
     {
         SPOUser.GetSharePointScope("https://contoso.sharepoint.com/sites/team")
