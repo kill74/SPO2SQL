@@ -6,6 +6,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
 using Microsoft.SharePoint.Client;
+using Polly;
+using Polly.Retry;
 using SPO2SQL.Logging;
 
 namespace SPO2SQL.SharePoint;
@@ -19,10 +21,21 @@ namespace SPO2SQL.SharePoint;
 internal sealed class RetryExhaustedException(string message, Exception? innerException)
     : InvalidOperationException(message, innerException);
 
+/// <summary>
+/// Retry facade backed by a Polly resilience pipeline. The pipeline owns the
+/// retry orchestration (attempt counting, exception filtering, backoff and
+/// cancellation) while this type keeps SPO2SQL's historical configuration
+/// contract, transient-error classification, logging and exhaustion exception.
+/// </summary>
 public class RetryPolicy
 {
+    /// <summary>SharePoint throttling never asks us to wait longer than this.</summary>
+    private const int MaxRetryAfterDelayMs = 300_000;
+
     private readonly int _maxRetries;
     private readonly int _initialDelayMs;
+    private readonly ResiliencePipeline _syncPipeline;
+    private readonly ResiliencePipeline _asyncPipeline;
 
     public RetryPolicy(int maxRetries = 3, int initialDelayMs = 1000)
     {
@@ -38,84 +51,48 @@ public class RetryPolicy
 
         _maxRetries = maxRetries;
         _initialDelayMs = initialDelayMs;
+
+        // Only the asynchronous pipeline honours a server-provided Retry-After,
+        // matching the in-house implementation where just the async overload
+        // inspected WebException response headers.
+        _syncPipeline = BuildPipeline(honorRetryAfter: false);
+        _asyncPipeline = BuildPipeline(honorRetryAfter: true);
     }
+
+    private ResiliencePipeline BuildPipeline(bool honorRetryAfter) =>
+        new ResiliencePipelineBuilder()
+            .AddRetry(new RetryStrategyOptions
+            {
+                ShouldHandle = args => new ValueTask<bool>(IsTransientError(args.Outcome.Exception!)),
+                MaxRetryAttempts = _maxRetries,
+                Delay = TimeSpan.FromMilliseconds(_initialDelayMs),
+                BackoffType = DelayBackoffType.Exponential,
+                DelayGenerator = args => new ValueTask<TimeSpan?>(
+                    TimeSpan.FromMilliseconds(
+                        CalculateDelay(args.AttemptNumber + 1, args.Outcome.Exception, honorRetryAfter))),
+                OnRetry = args =>
+                {
+                    string operationName = args.Context.OperationKey ?? "Unknown";
+                    Logger.LogWarning(
+                        $"Transient error in '{operationName}': {args.Outcome.Exception?.Message}. " +
+                        $"Retrying in {(int)args.RetryDelay.TotalMilliseconds}ms (attempt {args.AttemptNumber + 1}/{_maxRetries})");
+                    return default;
+                },
+            })
+            .Build();
 
     public T ExecuteWithRetry<T>(Func<T> operation, string operationName = "Unknown")
     {
         ArgumentNullException.ThrowIfNull(operation);
 
-        int attempt = 0;
-
-        while (attempt <= _maxRetries)
-        {
-            try
-            {
-                if (attempt > 0)
-                {
-                    Logger.LogWarning($"Retry attempt {attempt} of {_maxRetries} for operation '{operationName}'");
-                }
-
-                return operation();
-            }
-            catch (Exception ex) when (IsTransientError(ex) && attempt <= _maxRetries)
-            {
-                attempt++;
-                if (attempt > _maxRetries)
-                {
-                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
-                }
-
-                int delayMs = CalculateBackoffDelay(attempt);
-
-                Logger.LogWarning(
-                    $"Transient error in '{operationName}': {ex.Message}. " +
-                    $"Retrying in {delayMs}ms (attempt {attempt}/{_maxRetries})");
-
-                Thread.Sleep(delayMs);
-            }
-        }
-
-        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
+        return Execute(_syncPipeline, operationName, _ => operation(), CancellationToken.None);
     }
 
     public T ExecuteWithRetry<T>(Func<T> operation, CancellationToken cancellationToken, string operationName = "Unknown")
     {
         ArgumentNullException.ThrowIfNull(operation);
 
-        int attempt = 0;
-
-        while (attempt <= _maxRetries)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
-            {
-                if (attempt > 0)
-                {
-                    Logger.LogWarning($"Retry attempt {attempt} of {_maxRetries} for operation '{operationName}'");
-                }
-
-                return operation();
-            }
-            catch (Exception ex) when (IsTransientError(ex) && attempt <= _maxRetries)
-            {
-                attempt++;
-                if (attempt > _maxRetries)
-                {
-                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
-                }
-
-                int delayMs = CalculateBackoffDelay(attempt);
-
-                Logger.LogWarning(
-                    $"Transient error in '{operationName}': {ex.Message}. " +
-                    $"Retrying in {delayMs}ms (attempt {attempt}/{_maxRetries})");
-
-                cancellationToken.WaitHandle.WaitOne(delayMs);
-            }
-        }
-
-        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
+        return Execute(_syncPipeline, operationName, _ => operation(), cancellationToken);
     }
 
     /// <summary>
@@ -128,42 +105,11 @@ public class RetryPolicy
     {
         ArgumentNullException.ThrowIfNull(operation);
 
-        int attempt = 0;
-        while (attempt <= _maxRetries)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
-            {
-                if (attempt > 0)
-                {
-                    Logger.LogWarning($"Retry attempt {attempt} of {_maxRetries} for operation '{operationName}'");
-                }
-
-                return await operation().ConfigureAwait(false);
-            }
-            catch (Exception ex) when (IsTransientError(ex) && attempt <= _maxRetries)
-            {
-                attempt++;
-                if (attempt > _maxRetries)
-                {
-                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
-                }
-
-                // Honour a Retry-After header from the server (SharePoint
-                // throttling) when present; capped at 5 minutes.
-                int delayMs = (int)Math.Min(
-                    GetRetryAfterDelay(ex)?.TotalMilliseconds ?? CalculateBackoffDelay(attempt),
-                    300_000);
-                Logger.LogWarning(
-                    $"Transient error in '{operationName}': {ex.Message}. " +
-                    $"Retrying in {delayMs}ms (attempt {attempt}/{_maxRetries})");
-
-                await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
+        return await ExecuteAsync(
+            _asyncPipeline,
+            operationName,
+            _ => operation(),
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task ExecuteWithRetryAsync(
@@ -173,94 +119,121 @@ public class RetryPolicy
     {
         ArgumentNullException.ThrowIfNull(operation);
 
-        await ExecuteWithRetryAsync(
-            async () =>
+        await ExecuteAsync(
+            _asyncPipeline,
+            operationName,
+            async _ =>
             {
                 await operation().ConfigureAwait(false);
                 return true;
             },
-            cancellationToken,
-            operationName).ConfigureAwait(false);
+            cancellationToken).ConfigureAwait(false);
     }
 
     public void ExecuteWithRetry(Action operation, CancellationToken cancellationToken, string operationName = "Unknown")
     {
         ArgumentNullException.ThrowIfNull(operation);
 
-        int attempt = 0;
-
-        while (attempt <= _maxRetries)
+        Execute(_syncPipeline, operationName, _ =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
-            {
-                if (attempt > 0)
-                {
-                    Logger.LogWarning($"Retry attempt {attempt} of {_maxRetries} for operation '{operationName}'");
-                }
-
-                operation();
-                return;
-            }
-            catch (Exception ex) when (IsTransientError(ex) && attempt <= _maxRetries)
-            {
-                attempt++;
-                if (attempt > _maxRetries)
-                {
-                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
-                }
-
-                int delayMs = CalculateBackoffDelay(attempt);
-
-                Logger.LogWarning(
-                    $"Transient error in '{operationName}': {ex.Message}. " +
-                    $"Retrying in {delayMs}ms (attempt {attempt}/{_maxRetries})");
-
-                cancellationToken.WaitHandle.WaitOne(delayMs);
-            }
-        }
-
-        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
+            operation();
+            return true;
+        }, cancellationToken);
     }
 
     public void ExecuteWithRetry(Action operation, string operationName = "Unknown")
     {
         ArgumentNullException.ThrowIfNull(operation);
 
+        Execute(_syncPipeline, operationName, _ =>
+        {
+            operation();
+            return true;
+        }, CancellationToken.None);
+    }
+
+    private T Execute<T>(
+        ResiliencePipeline pipeline,
+        string operationName,
+        Func<CancellationToken, T> operation,
+        CancellationToken cancellationToken)
+    {
+        // The in-house loop checked the token before every attempt, including
+        // the first one, so a pre-cancelled token never ran the operation.
+        cancellationToken.ThrowIfCancellationRequested();
+
+        ResilienceContext context = ResilienceContextPool.Shared.Get(operationName, cancellationToken);
         int attempt = 0;
 
-        while (attempt <= _maxRetries)
+        try
         {
-            try
-            {
-                if (attempt > 0)
+            return pipeline.Execute(
+                ctx =>
                 {
-                    Logger.LogWarning($"Retry attempt {attempt} of {_maxRetries} for operation '{operationName}'");
-                }
+                    if (attempt > 0)
+                    {
+                        Logger.LogWarning(
+                            $"Retry attempt {attempt} of {_maxRetries} for operation '{operationName}'");
+                    }
 
-                operation();
-                return;
-            }
-            catch (Exception ex) when (IsTransientError(ex) && attempt <= _maxRetries)
-            {
-                attempt++;
-                if (attempt > _maxRetries)
-                {
-                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
-                }
-
-                int delayMs = CalculateBackoffDelay(attempt);
-
-                Logger.LogWarning(
-                    $"Transient error in '{operationName}': {ex.Message}. " +
-                    $"Retrying in {delayMs}ms (attempt {attempt}/{_maxRetries})");
-
-                Thread.Sleep(delayMs);
-            }
+                    attempt++;
+                    return operation(ctx.CancellationToken);
+                },
+                context);
         }
+        catch (Exception ex) when (IsTransientError(ex))
+        {
+            // Cancellation wins over the retry outcome, like the loop that
+            // observed the token at the start of the next attempt.
+            cancellationToken.ThrowIfCancellationRequested();
 
-        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
+            throw new RetryExhaustedException(
+                $"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
+        }
+        finally
+        {
+            ResilienceContextPool.Shared.Return(context);
+        }
+    }
+
+    private async Task<T> ExecuteAsync<T>(
+        ResiliencePipeline pipeline,
+        string operationName,
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        ResilienceContext context = ResilienceContextPool.Shared.Get(operationName, cancellationToken);
+        int attempt = 0;
+
+        try
+        {
+            return await pipeline.ExecuteAsync(
+                async ctx =>
+                {
+                    if (attempt > 0)
+                    {
+                        Logger.LogWarning(
+                            $"Retry attempt {attempt} of {_maxRetries} for operation '{operationName}'");
+                    }
+
+                    attempt++;
+                    return await operation(ctx.CancellationToken).ConfigureAwait(false);
+                },
+                context).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsTransientError(ex))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            throw new RetryExhaustedException(
+                $"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
+        }
+        finally
+        {
+            ResilienceContextPool.Shared.Return(context);
+        }
     }
 
     /// <summary>
@@ -414,7 +387,16 @@ public class RetryPolicy
         return null;
     }
 
-    private static TimeSpan? GetRetryAfterDelay(Exception ex)
+    internal int CalculateDelay(int attempt, Exception? exception, bool honorRetryAfter)
+    {
+        TimeSpan? retryAfter = honorRetryAfter ? GetRetryAfterDelay(exception) : null;
+
+        return (int)Math.Min(
+            retryAfter?.TotalMilliseconds ?? CalculateBackoffDelay(attempt, _initialDelayMs),
+            MaxRetryAfterDelayMs);
+    }
+
+    private static TimeSpan? GetRetryAfterDelay(Exception? ex)
     {
         for (Exception? current = ex; current != null; current = current.InnerException)
         {
@@ -428,9 +410,9 @@ public class RetryPolicy
         return null;
     }
 
-    private int CalculateBackoffDelay(int attempt)
+    internal static int CalculateBackoffDelay(int attempt, int initialDelayMs)
     {
-        int exponentialDelay = _initialDelayMs * (int)Math.Pow(2, attempt - 1);
+        int exponentialDelay = initialDelayMs * (int)Math.Pow(2, attempt - 1);
 
         int jitter = (int)(exponentialDelay * 0.1 * (Random.Shared.NextDouble() - 0.5) * 2);
 
@@ -440,6 +422,6 @@ public class RetryPolicy
     public override string ToString()
     {
         return $"RetryPolicy [MaxRetries: {_maxRetries}, InitialDelay: {_initialDelayMs}ms, " +
-               $"MaxBackoff: {CalculateBackoffDelay(_maxRetries)}ms]";
+               $"MaxBackoff: {CalculateBackoffDelay(_maxRetries, _initialDelayMs)}ms]";
     }
 }
