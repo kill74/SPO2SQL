@@ -23,7 +23,8 @@ incremental watermarks, safe schema evolution, and app-only authentication.
   <a href="https://github.com/kill74/SPO2SQL/releases">Releases</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="docs/OPERATIONS.md">Operations runbook</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="https://github.com/kill74/SPO2SQL/stargazers">★ Star</a>
 </p>
 
 <img src="docs/assets/demo.svg" alt="Example SPO2SQL terminal run" width="760" />
@@ -144,11 +145,25 @@ SPOtoSQL-Snapshots/            Historical .NET Framework source (reference only)
 
 ### Prerequisites
 
-- .NET SDK 10.0 (pinned through `global.json`)
+- .NET 10 runtime — or the .NET SDK 10.0 (pinned through `global.json`) if building
+  from source; the Release bundles are framework-dependent publishes
 - Network access to the target SharePoint Online site
 - SQL Server with `CREATE TABLE` / `ALTER` rights on the destination database
 - An app registration with SharePoint application permissions (recommended), or a
   legacy user account
+
+### Download a release binary
+
+No build required: grab `spo2sql-linux-x64.zip` or `spo2sql-win-x64.zip` from
+[Releases](https://github.com/kill74/SPO2SQL/releases), unzip it, and run
+`SPO2SQL.Console` (`SPO2SQL.Console.exe` on Windows) from that folder — the host
+needs the .NET 10 runtime (see Prerequisites). Configure it via
+`appsettings.json` next to the executable or `SPO2SQL_`-prefixed environment
+variables ([Configuration](#configuration)), then pre-flight with:
+
+```bash
+./SPO2SQL.Console --validate-only
+```
 
 ### Build and test
 
