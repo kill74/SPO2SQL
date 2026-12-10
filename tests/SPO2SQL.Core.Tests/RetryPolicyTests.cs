@@ -84,12 +84,18 @@ public class RetryPolicyTests
         var policy = new RetryPolicy(maxRetries: 3, initialDelayMs: 100);
         using var cts = new CancellationTokenSource();
         cts.Cancel();
+        bool invoked = false;
 
         var act = async () => await policy.ExecuteWithRetryAsync(
-            () => Task.FromResult(1),
+            () =>
+            {
+                invoked = true;
+                return Task.FromResult(1);
+            },
             cts.Token);
 
         await act.Should().ThrowAsync<OperationCanceledException>();
+        invoked.Should().BeFalse();
     }
 
     [Theory]
@@ -254,9 +260,179 @@ public class RetryPolicyTests
         var policy = new RetryPolicy(maxRetries: 3, initialDelayMs: 100);
         using var cts = new CancellationTokenSource();
         cts.Cancel();
+        bool invoked = false;
 
-        var act = () => policy.ExecuteWithRetry(() => 42, cts.Token);
+        var act = () => policy.ExecuteWithRetry(() =>
+        {
+            invoked = true;
+            return 42;
+        }, cts.Token);
 
         act.Should().Throw<OperationCanceledException>();
+        invoked.Should().BeFalse();
+    }
+
+    [Fact]
+    public void ExecuteWithRetry_NonTransientError_IsNotRetried()
+    {
+        var policy = new RetryPolicy(maxRetries: 3, initialDelayMs: 100);
+        int attempts = 0;
+
+        var act = () => policy.ExecuteWithRetry<int>(() =>
+        {
+            attempts++;
+            throw new InvalidOperationException("deterministic failure");
+        });
+
+        act.Should().Throw<InvalidOperationException>().WithMessage("deterministic failure");
+        attempts.Should().Be(1);
+    }
+
+    [Fact]
+    public void ExecuteWithRetry_RetryExhaustedFromInnerPolicy_IsNotRetriedAgain()
+    {
+        // Outer layers must not multiply attempts when a nested policy is
+        // already exhausted.
+        var policy = new RetryPolicy(maxRetries: 3, initialDelayMs: 100);
+        int attempts = 0;
+        var exhausted = new RetryExhaustedException("inner policy exhausted", new TimeoutException());
+
+        var act = () => policy.ExecuteWithRetry<int>(() =>
+        {
+            attempts++;
+            throw exhausted;
+        });
+
+        act.Should().Throw<RetryExhaustedException>().Which.Should().BeSameAs(exhausted);
+        attempts.Should().Be(1);
+    }
+
+    [Fact]
+    public void ExecuteWithRetry_ActionOverload_RetriesTransientFailure()
+    {
+        var policy = new RetryPolicy(maxRetries: 2, initialDelayMs: 100);
+        int attempts = 0;
+
+        policy.ExecuteWithRetry(() =>
+        {
+            attempts++;
+            if (attempts < 2)
+            {
+                throw new TimeoutException("Simulated transient error");
+            }
+        });
+
+        attempts.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task ExecuteWithRetryAsync_NonGenericOverload_RetriesTransientFailure()
+    {
+        var policy = new RetryPolicy(maxRetries: 2, initialDelayMs: 100);
+        int attempts = 0;
+
+        await policy.ExecuteWithRetryAsync(async () =>
+        {
+            attempts++;
+            await Task.Yield();
+            if (attempts < 2)
+            {
+                throw new TimeoutException("Simulated transient error");
+            }
+        }, CancellationToken.None);
+
+        attempts.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task ExecuteWithRetryAsync_CancelledDuringRetryDelay_ThrowsOperationCanceledException()
+    {
+        var policy = new RetryPolicy(maxRetries: 3, initialDelayMs: 10_000);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+
+        var act = async () => await policy.ExecuteWithRetryAsync<int>(
+            () => throw new TimeoutException("Simulated transient error"),
+            cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+    }
+
+    [Fact]
+    public void ExecuteWithRetry_CancelledDuringRetryDelay_ThrowsOperationCanceledException()
+    {
+        var policy = new RetryPolicy(maxRetries: 3, initialDelayMs: 10_000);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+
+        var act = () => policy.ExecuteWithRetry<int>(
+            () => throw new TimeoutException("Simulated transient error"),
+            cts.Token);
+
+        act.Should().Throw<OperationCanceledException>();
+    }
+
+    [Theory]
+    [InlineData(1, 1000, 900, 1100)]
+    [InlineData(2, 1000, 1800, 2200)]
+    [InlineData(3, 1000, 3600, 4400)]
+    [InlineData(4, 1000, 7200, 8800)]
+    public void CalculateBackoffDelay_AppliesExponentialBackoffWithTenPercentJitter(
+        int attempt, int initialDelayMs, int minimum, int maximum)
+    {
+        int delay = RetryPolicy.CalculateBackoffDelay(attempt, initialDelayMs);
+
+        delay.Should().BeInRange(minimum, maximum);
+    }
+
+    [Fact]
+    public void CalculateBackoffDelay_NeverGoesBelowMinimumDelay()
+    {
+        RetryPolicy.CalculateBackoffDelay(attempt: 1, initialDelayMs: 100)
+            .Should().BeGreaterThanOrEqualTo(100);
+    }
+
+    [Fact]
+    public void CalculateDelay_WithRetryAfterHeader_UsesServerDelay()
+    {
+        var policy = new RetryPolicy(maxRetries: 3, initialDelayMs: 1000);
+
+        int delay = policy.CalculateDelay(attempt: 1, ThrottledWithRetryAfter("120"), honorRetryAfter: true);
+
+        delay.Should().Be(120_000);
+    }
+
+    [Fact]
+    public void CalculateDelay_WithRetryAfterHeader_CapsAtFiveMinutes()
+    {
+        var policy = new RetryPolicy(maxRetries: 3, initialDelayMs: 1000);
+
+        int delay = policy.CalculateDelay(attempt: 1, ThrottledWithRetryAfter("600"), honorRetryAfter: true);
+
+        delay.Should().Be(300_000);
+    }
+
+    [Fact]
+    public void CalculateDelay_WithoutRetryAfterHonouring_UsesBackoff()
+    {
+        var policy = new RetryPolicy(maxRetries: 3, initialDelayMs: 1000);
+
+        int delay = policy.CalculateDelay(attempt: 1, ThrottledWithRetryAfter("120"), honorRetryAfter: false);
+
+        delay.Should().BeInRange(900, 1100);
+    }
+
+    private static System.Net.WebException ThrottledWithRetryAfter(string headerValue)
+    {
+        var response = new StubWebResponse(
+            new System.Net.WebHeaderCollection { { "Retry-After", headerValue } });
+
+        return new System.Net.WebException(
+            "throttled", null, System.Net.WebExceptionStatus.ProtocolError, response);
+    }
+
+    private sealed class StubWebResponse(System.Net.WebHeaderCollection headers) : System.Net.WebResponse
+    {
+        public override System.Net.WebHeaderCollection Headers => headers;
+
+        public override System.IO.Stream GetResponseStream() => System.IO.Stream.Null;
     }
 }
