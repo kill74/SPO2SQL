@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using FluentAssertions;
 using SPO2SQL.Configuration;
 using Xunit;
@@ -12,11 +14,15 @@ public class ApplicationOptionsTests
         var options = new ApplicationOptions();
 
         options.Name.Should().Be("SharePoint Sync Tool");
-        options.Version.Should().Be("2.0.0");
+        options.Version.Should().Be("2.1.0");
         options.Environment.Should().Be("Production");
         options.EnableMetrics.Should().BeTrue();
         options.EnableHealthChecks.Should().BeTrue();
         options.MaxParallelLists.Should().Be(8);
+        options.ValidateOnly.Should().BeFalse();
+        options.EnableConsoleTelemetry.Should().BeFalse();
+        options.JsonConsoleLogging.Should().BeFalse();
+        options.ShutdownTimeoutSeconds.Should().Be(300);
     }
 }
 
@@ -77,15 +83,17 @@ public class SharePointOptionsTests
     [Fact]
     public void Validate_WithCompleteAppOnlySettings_AcceptsExistingCertificate()
     {
-        string certificatePath = Path.GetTempFileName();
+        (string certificatePath, string certificatePassword) =
+            CreateTestCertificate(DateTimeOffset.UtcNow.AddYears(1));
         try
         {
             var options = new SharePointOptions
             {
                 SiteUrl = "https://contoso.sharepoint.com",
-                TenantId = "tenant-id",
-                ClientId = "client-id",
-                CertificatePath = certificatePath
+                TenantId = Guid.NewGuid().ToString(),
+                ClientId = Guid.NewGuid().ToString(),
+                CertificatePath = certificatePath,
+                CertificatePassword = certificatePassword
             };
 
             Validate(options).Should().BeEmpty();
@@ -95,6 +103,72 @@ public class SharePointOptionsTests
         {
             File.Delete(certificatePath);
         }
+    }
+
+    [Fact]
+    public void Validate_WithExpiredCertificate_ReturnsError()
+    {
+        (string certificatePath, string certificatePassword) =
+            CreateTestCertificate(DateTimeOffset.UtcNow.AddDays(-1));
+        try
+        {
+            var options = new SharePointOptions
+            {
+                SiteUrl = "https://contoso.sharepoint.com",
+                TenantId = Guid.NewGuid().ToString(),
+                ClientId = Guid.NewGuid().ToString(),
+                CertificatePath = certificatePath,
+                CertificatePassword = certificatePassword
+            };
+
+            Validate(options).Should().Contain(result =>
+                result.ErrorMessage != null && result.ErrorMessage.Contains("expired", StringComparison.Ordinal));
+        }
+        finally
+        {
+            File.Delete(certificatePath);
+        }
+    }
+
+    [Fact]
+    public void Validate_WithNonGuidTenantOrClient_ReturnsError()
+    {
+        (string certificatePath, string certificatePassword) =
+            CreateTestCertificate(DateTimeOffset.UtcNow.AddYears(1));
+        try
+        {
+            var options = new SharePointOptions
+            {
+                SiteUrl = "https://contoso.sharepoint.com",
+                TenantId = "not-a-guid",
+                ClientId = "also-not-a-guid",
+                CertificatePath = certificatePath,
+                CertificatePassword = certificatePassword
+            };
+
+            Validate(options).Should().Contain(result =>
+                result.ErrorMessage == "SharePoint TenantId must be a GUID.");
+            Validate(options).Should().Contain(result =>
+                result.ErrorMessage == "SharePoint ClientId must be a GUID.");
+        }
+        finally
+        {
+            File.Delete(certificatePath);
+        }
+    }
+
+    private static (string Path, string Password) CreateTestCertificate(DateTimeOffset notAfter)
+    {
+        const string password = "test-password";
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest(
+            "CN=SPO2SQL.Test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var certificate = request.CreateSelfSigned(
+            DateTimeOffset.UtcNow.AddDays(-2), notAfter);
+
+        string path = Path.GetTempFileName();
+        File.WriteAllBytes(path, certificate.Export(X509ContentType.Pkcs12, password));
+        return (path, password);
     }
 
     [Fact]
@@ -132,6 +206,8 @@ public class SqlOptionsTests
 
         options.CommandTimeoutSeconds.Should().Be(300);
         options.BatchSize.Should().Be(500);
+        options.SharePointPageSize.Should().BeNull();
+        options.SqlBulkCopyBatchSize.Should().BeNull();
         options.EnforceEncryption.Should().BeTrue();
         options.ConnectionString.Should().BeEmpty();
     }

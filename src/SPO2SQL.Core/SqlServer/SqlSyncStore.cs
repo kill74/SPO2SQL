@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Data;
 using System.Globalization;
 using Microsoft.Data.SqlClient;
@@ -35,6 +36,22 @@ internal sealed record ApplyRequest
 
 internal sealed record ApplyResult(int Updated, int Inserted, int SoftDeleted);
 
+/// <summary>One durable row of sync history, written after each list apply.</summary>
+internal sealed record SyncRunRecord(
+    Guid RunId,
+    string TableName,
+    string? ListName,
+    string Mode,
+    string Status,
+    int ItemsRead,
+    int ItemsUpdated,
+    int ItemsInserted,
+    int SoftDeleted,
+    DateTime StartedUtc,
+    DateTime? CompletedUtc,
+    long DurationMs,
+    string? Error);
+
 /// <summary>
 /// Owns the SQL Server side of a list synchronization: schema evolution, checkpoint
 /// metadata, a distributed lock and the transactional staging-based apply.
@@ -42,6 +59,16 @@ internal sealed record ApplyResult(int Updated, int Inserted, int SoftDeleted);
 internal sealed class SqlSyncStore
 {
     private const string SchemaLockResource = "SPO2SQL:Schema";
+
+    /// <summary>Above this many staged rows, indexing #staging pays for itself in the upsert joins.</summary>
+    private const int StagingIndexThreshold = 1000;
+
+    // Columns already verified present (plus the SourceItemId index) for a
+    // table in this process, keyed by data source + database + table. A sync
+    // run is a short-lived process and the per-table sync lock excludes a
+    // concurrent run for the same table, so re-checking sys.columns and the
+    // index metadata for every list is pure round-trip overhead.
+    private static readonly ConcurrentDictionary<string, string[]> s_ensuredSchemas = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly SqlConnection _connection;
     private readonly string _tableName;
@@ -84,6 +111,18 @@ internal sealed class SqlSyncStore
 
     public async Task EnsureMetadataTableAsync(CancellationToken cancellationToken)
     {
+        // Fast path: the table already exists (the common case). Checking first
+        // avoids serialising every parallel list on the schema lock below.
+        await using (SqlCommand check = CreateCommand())
+        {
+            check.CommandText = "SELECT CASE WHEN OBJECT_ID(N'[Metadata]', N'U') IS NULL OR OBJECT_ID(N'[SyncRuns]', N'U') IS NULL THEN 0 ELSE 1 END";
+            object? exists = await check.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            if (Convert.ToInt32(exists, CultureInfo.InvariantCulture) != 0)
+            {
+                return;
+            }
+        }
+
         // Metadata is shared by every list, so serialise the one-time DDL across
         // concurrent list synchronizations instead of racing on CREATE TABLE.
         int result = await AcquireAppLockAsync(SchemaLockResource, lockTimeoutMs: 30_000, cancellationToken)
@@ -104,6 +143,26 @@ BEGIN
     (
         [TableName] nvarchar(255) NOT NULL CONSTRAINT [PK_Metadata] PRIMARY KEY,
         [LastRefreshDate] datetime2 NULL
+    );
+END
+
+IF OBJECT_ID(N'[SyncRuns]', N'U') IS NULL
+BEGIN
+    CREATE TABLE [SyncRuns]
+    (
+        [RunId] uniqueidentifier NOT NULL CONSTRAINT [PK_SyncRuns] PRIMARY KEY,
+        [TableName] nvarchar(255) NOT NULL,
+        [ListName] nvarchar(255) NULL,
+        [Mode] nvarchar(20) NOT NULL,
+        [Status] nvarchar(20) NOT NULL,
+        [ItemsRead] int NOT NULL,
+        [ItemsUpdated] int NOT NULL,
+        [ItemsInserted] int NOT NULL,
+        [SoftDeleted] int NOT NULL,
+        [StartedUtc] datetime2 NOT NULL,
+        [CompletedUtc] datetime2 NULL,
+        [DurationMs] bigint NOT NULL,
+        [Error] nvarchar(4000) NULL
     );
 END";
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -129,7 +188,35 @@ END";
         command.CommandText = "SELECT LastRefreshDate FROM Metadata WHERE TableName = @TableName";
         command.Parameters.Add("@TableName", SqlDbType.NVarChar, 255).Value = _tableName;
         object? result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return ConvertLastSyncValue(result);
+    }
 
+    /// <summary>
+    /// Table existence and checkpoint in a single round trip. Requires the
+    /// [Metadata] table to exist — callers run EnsureMetadataTableAsync first.
+    /// </summary>
+    public async Task<(bool TableExists, DateTime? LastSync)> GetTableExistsAndLastSyncAsync(CancellationToken cancellationToken)
+    {
+        await using SqlCommand command = CreateCommand();
+        command.CommandText = @"
+SELECT CASE WHEN OBJECT_ID(@TableName, N'U') IS NULL THEN 0 ELSE 1 END,
+       (SELECT LastRefreshDate FROM Metadata WHERE TableName = @BareTableName)";
+        command.Parameters.Add("@TableName", SqlDbType.NVarChar, 255).Value = SafeTable;
+        command.Parameters.Add("@BareTableName", SqlDbType.NVarChar, 255).Value = _tableName;
+
+        await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return (false, null);
+        }
+
+        bool exists = Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture) != 0;
+        object? lastSync = reader.IsDBNull(1) ? null : reader.GetValue(1);
+        return (exists, ConvertLastSyncValue(lastSync));
+    }
+
+    private static DateTime? ConvertLastSyncValue(object? result)
+    {
         if (result is null or DBNull)
         {
             return null;
@@ -149,6 +236,8 @@ END";
             : null;
     }
 
+    private string SchemaCacheKey() => $"{_connection.DataSource}|{_connection.Database}|{_tableName}";
+
     public async Task CreateTableAsync(IReadOnlyList<SqlColumn> columns, CancellationToken cancellationToken)
     {
         var definitions = new List<string>
@@ -166,6 +255,14 @@ END";
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
         await EnsureSourceItemIdIndexAsync(cancellationToken).ConfigureAwait(false);
+        s_ensuredSchemas[SchemaCacheKey()] = new[]
+        {
+            SyncColumns.Snapshot,
+            SyncColumns.SourceItemId,
+            SyncColumns.IsDeleted,
+            SyncColumns.DeletedUtc,
+            SyncColumns.SyncRunId
+        }.Concat(columns.Select(column => column.Name)).ToArray();
         Logger.Log(1, "[CreateTable] Successfully created table: " + _tableName);
     }
 
@@ -176,8 +273,6 @@ END";
     /// </summary>
     public async Task AddMissingColumnsAsync(IReadOnlyList<SqlColumn> columns, CancellationToken cancellationToken)
     {
-        HashSet<string> existing = await GetExistingColumnsAsync(cancellationToken).ConfigureAwait(false);
-
         var technical = new[]
         {
             new SqlColumn(SyncColumns.SourceItemId, "int"),
@@ -185,6 +280,19 @@ END";
             new SqlColumn(SyncColumns.DeletedUtc, "datetime2"),
             new SqlColumn(SyncColumns.SyncRunId, "uniqueidentifier")
         };
+
+        string cacheKey = SchemaCacheKey();
+        if (s_ensuredSchemas.TryGetValue(cacheKey, out string[]? ensuredColumns))
+        {
+            var ensured = new HashSet<string>(ensuredColumns, StringComparer.OrdinalIgnoreCase);
+            if (technical.Concat(columns).All(column => ensured.Contains(column.Name)))
+            {
+                Logger.Log(1, $"[UpdateTableDesign] Schema already ensured for {_tableName}; skipping column check.");
+                return;
+            }
+        }
+
+        HashSet<string> existing = await GetExistingColumnsAsync(cancellationToken).ConfigureAwait(false);
 
         bool addedSourceItemId = false;
         int added = 0;
@@ -212,6 +320,7 @@ END";
         }
 
         await EnsureSourceItemIdIndexAsync(cancellationToken).ConfigureAwait(false);
+        s_ensuredSchemas[cacheKey] = existing.ToArray();
         Logger.Log(1, $"[UpdateTableDesign] Design update completed. Added columns: {added}");
     }
 
@@ -220,10 +329,58 @@ END";
     /// SourceItemId, optional soft delete, and the checkpoint update. Nothing is
     /// committed unless every step succeeds.
     /// </summary>
-    public async Task<ApplyResult> ApplyAsync(ApplyRequest request, CancellationToken cancellationToken)
+    public Task<ApplyResult> ApplyAsync(ApplyRequest request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
 
+        return ApplyCoreAsync(
+            request,
+            async innerToken =>
+            {
+                await BulkCopyToStagingAsync(request, innerToken).ConfigureAwait(false);
+                return request.Items.Count;
+            },
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Streaming variant of <see cref="ApplyAsync"/>: each page is bulk-copied
+    /// into staging as it arrives (bounding memory on large lists), then the
+    /// same single-transaction upsert + checkpoint runs. A failure anywhere
+    /// in the stream rolls the whole apply back, exactly like the batch path.
+    /// <paramref name="request"/>.Items is ignored by this overload.
+    /// </summary>
+    public Task<ApplyResult> ApplyPagedAsync(
+        ApplyRequest request,
+        IAsyncEnumerable<IReadOnlyList<ISyncItem>> pages,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(pages);
+
+        return ApplyCoreAsync(
+            request,
+            async innerToken =>
+            {
+                int total = 0;
+                await foreach (IReadOnlyList<ISyncItem> page in pages
+                                   .WithCancellation(innerToken)
+                                   .ConfigureAwait(false))
+                {
+                    total += page.Count;
+                    await BulkCopyPageToStagingAsync(request, page, innerToken).ConfigureAwait(false);
+                }
+
+                return total;
+            },
+            cancellationToken);
+    }
+
+    private async Task<ApplyResult> ApplyCoreAsync(
+        ApplyRequest request,
+        Func<CancellationToken, Task<int>> bulkCopyAllAsync,
+        CancellationToken cancellationToken)
+    {
         if (_transaction != null)
         {
             throw new InvalidOperationException("An apply operation is already in progress.");
@@ -235,9 +392,10 @@ END";
         try
         {
             await CreateStagingAsync(cancellationToken).ConfigureAwait(false);
-            await BulkCopyToStagingAsync(request, cancellationToken).ConfigureAwait(false);
+            int totalItems = await bulkCopyAllAsync(cancellationToken).ConfigureAwait(false);
+            await CreateStagingIndexAsync(totalItems, cancellationToken).ConfigureAwait(false);
 
-            int updated = await ApplyUpsertAsync(request, cancellationToken).ConfigureAwait(false);
+            (int updated, int inserted) = await ApplyUpsertAsync(request, cancellationToken).ConfigureAwait(false);
             int softDeleted = request.FullSync
                 ? await ApplySoftDeleteAsync(request, cancellationToken).ConfigureAwait(false)
                 : 0;
@@ -247,8 +405,8 @@ END";
             await _transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             _committed = true;
 
-            Logger.Log(1, $"[Apply] Committed. Updated: {updated}, Inserted: {request.Items.Count - updated}, Soft-deleted: {softDeleted}");
-            return new ApplyResult(updated, Math.Max(0, request.Items.Count - updated), softDeleted);
+            Logger.Log(1, $"[Apply] Committed. Updated: {updated}, Inserted: {inserted}, Soft-deleted: {softDeleted}");
+            return new ApplyResult(updated, inserted, softDeleted);
         }
         catch
         {
@@ -280,7 +438,13 @@ END";
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task BulkCopyToStagingAsync(ApplyRequest request, CancellationToken cancellationToken)
+    private Task BulkCopyToStagingAsync(ApplyRequest request, CancellationToken cancellationToken) =>
+        BulkCopyPageToStagingAsync(request, request.Items, cancellationToken);
+
+    private async Task BulkCopyPageToStagingAsync(
+        ApplyRequest request,
+        IReadOnlyList<ISyncItem> items,
+        CancellationToken cancellationToken)
     {
         using var bulkCopy = new SqlBulkCopy(_connection, SqlBulkCopyOptions.Default, _transaction)
         {
@@ -297,11 +461,24 @@ END";
             bulkCopy.ColumnMappings.Add(column, column);
         }
 
-        using var reader = new ListItemDataReader(request.Items, request.Fields, request.Snapshot);
+        using var reader = new ListItemDataReader(items, request.Fields, request.Snapshot, request.Columns);
         await bulkCopy.WriteToServerAsync(reader, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<int> ApplyUpsertAsync(ApplyRequest request, CancellationToken cancellationToken)
+    private async Task CreateStagingIndexAsync(int itemCount, CancellationToken cancellationToken)
+    {
+        if (itemCount < StagingIndexThreshold)
+        {
+            return;
+        }
+
+        await using SqlCommand command = CreateCommand(_transaction);
+        command.CommandText =
+            $"CREATE INDEX [IX_staging_{SyncColumns.SourceItemId}] ON #staging ([{SyncColumns.SourceItemId}]);";
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<(int Updated, int Inserted)> ApplyUpsertAsync(ApplyRequest request, CancellationToken cancellationToken)
     {
         var setClauses = request.Columns
             .Select(column => $"t.[{Escape(column.Name)}] = s.[{Escape(column.Name)}]")
@@ -331,34 +508,29 @@ END";
         };
         selectValues.AddRange(request.Columns.Select(column => $"s.[{Escape(column.Name)}]"));
 
-        await using SqlCommand command = CreateCommand(_transaction);
-        command.CommandText = $@"
+        // UPDATE and INSERT run as separate commands so each reports its own
+        // affected-row count. (Previously a separate COUNT ... NOT EXISTS query
+        // duplicated the INSERT's anti-join just to derive these numbers.)
+        await using SqlCommand updateCommand = CreateCommand(_transaction);
+        updateCommand.CommandText = $@"
 UPDATE t SET {string.Join(", ", setClauses)}
 FROM {SafeTable} AS t
-INNER JOIN #staging AS s ON s.[{SyncColumns.SourceItemId}] = t.[{SyncColumns.SourceItemId}];
+INNER JOIN #staging AS s ON s.[{SyncColumns.SourceItemId}] = t.[{SyncColumns.SourceItemId}];";
+        AddRunParameters(updateCommand, request);
+        int updated = await updateCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
+        await using SqlCommand insertCommand = CreateCommand(_transaction);
+        insertCommand.CommandText = $@"
 INSERT INTO {SafeTable} ({string.Join(", ", insertColumns)})
 SELECT {string.Join(", ", selectValues)}
 FROM #staging AS s
 WHERE NOT EXISTS (
     SELECT 1 FROM {SafeTable} AS t
     WHERE t.[{SyncColumns.SourceItemId}] = s.[{SyncColumns.SourceItemId}]);";
-        AddRunParameters(command, request);
+        AddRunParameters(insertCommand, request);
+        int inserted = await insertCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
-        // Count first: after the upsert every staged row exists in the destination.
-        await using SqlCommand countCommand = CreateCommand(_transaction);
-        countCommand.CommandText = $@"
-SELECT COUNT(*) FROM #staging AS s
-WHERE NOT EXISTS (
-    SELECT 1 FROM {SafeTable} AS t
-    WHERE t.[{SyncColumns.SourceItemId}] = s.[{SyncColumns.SourceItemId}]);";
-        int inserted = Convert.ToInt32(
-            await countCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-            CultureInfo.InvariantCulture);
-
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-        return request.Items.Count - inserted;
+        return (updated, inserted);
     }
 
     private async Task<int> ApplySoftDeleteAsync(ApplyRequest request, CancellationToken cancellationToken)
@@ -392,6 +564,74 @@ IF @@ROWCOUNT = 0
         command.Parameters.Add("@tableName", SqlDbType.NVarChar, 255).Value = _tableName;
 
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Appends one sync-history row. Runs outside the apply transaction: the
+    /// history is operational data and must never fail (or roll back) a sync
+    /// that already committed — callers decide how to handle failures here.
+    /// </summary>
+    public async Task RecordSyncRunAsync(SyncRunRecord record, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+
+        await using SqlCommand command = CreateCommand();
+        command.CommandText = @"
+INSERT INTO [SyncRuns]
+    ([RunId], [TableName], [ListName], [Mode], [Status], [ItemsRead], [ItemsUpdated],
+     [ItemsInserted], [SoftDeleted], [StartedUtc], [CompletedUtc], [DurationMs], [Error])
+VALUES
+    (@runId, @tableName, @listName, @mode, @status, @itemsRead, @itemsUpdated,
+     @itemsInserted, @softDeleted, @startedUtc, @completedUtc, @durationMs, @error)";
+
+        command.Parameters.Add("@runId", SqlDbType.UniqueIdentifier).Value = record.RunId;
+        command.Parameters.Add("@tableName", SqlDbType.NVarChar, 255).Value = record.TableName;
+        command.Parameters.Add("@listName", SqlDbType.NVarChar, 255).Value =
+            string.IsNullOrWhiteSpace(record.ListName) ? DBNull.Value : record.ListName;
+        command.Parameters.Add("@mode", SqlDbType.NVarChar, 20).Value = record.Mode;
+        command.Parameters.Add("@status", SqlDbType.NVarChar, 20).Value = record.Status;
+        command.Parameters.Add("@itemsRead", SqlDbType.Int).Value = record.ItemsRead;
+        command.Parameters.Add("@itemsUpdated", SqlDbType.Int).Value = record.ItemsUpdated;
+        command.Parameters.Add("@itemsInserted", SqlDbType.Int).Value = record.ItemsInserted;
+        command.Parameters.Add("@softDeleted", SqlDbType.Int).Value = record.SoftDeleted;
+        command.Parameters.Add("@startedUtc", SqlDbType.DateTime2).Value = record.StartedUtc;
+        command.Parameters.Add("@completedUtc", SqlDbType.DateTime2).Value =
+            record.CompletedUtc is DateTime completed ? completed : DBNull.Value;
+        command.Parameters.Add("@durationMs", SqlDbType.BigInt).Value = record.DurationMs;
+        command.Parameters.Add("@error", SqlDbType.NVarChar, 4000).Value =
+            string.IsNullOrWhiteSpace(record.Error)
+                ? DBNull.Value
+                : record.Error.Length > 4000 ? record.Error[..4000] : record.Error;
+
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Hard-deletes soft-deleted rows older than the retention window.
+    /// Returns 0 immediately when retention is disabled (days &lt;= 0).
+    /// </summary>
+    public async Task<int> DeleteExpiredSoftDeletedAsync(int retentionDays, DateTime utcNow, CancellationToken cancellationToken)
+    {
+        if (retentionDays <= 0)
+        {
+            return 0;
+        }
+
+        await using SqlCommand command = CreateCommand();
+        command.CommandText = $@"
+DELETE FROM {SafeTable}
+WHERE [{SyncColumns.IsDeleted}] = 1
+  AND [{SyncColumns.DeletedUtc}] IS NOT NULL
+  AND [{SyncColumns.DeletedUtc}] < @cutoff";
+        command.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = utcNow.AddDays(-retentionDays);
+
+        int deleted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        if (deleted > 0)
+        {
+            Logger.LogInformation($"[Retention] Hard-deleted {deleted} expired soft-deleted row(s) from {_tableName}.");
+        }
+
+        return deleted;
     }
 
     private static void AddRunParameters(SqlCommand command, ApplyRequest request)
@@ -444,7 +684,8 @@ IF NOT EXISTS (
     SELECT 1 FROM sys.indexes
     WHERE object_id = OBJECT_ID(@tableName) AND name = @indexName)
 BEGIN
-    CREATE INDEX [{Escape(indexName)}] ON {SafeTable} ([{SyncColumns.SourceItemId}]);
+    CREATE UNIQUE INDEX [{Escape(indexName)}] ON {SafeTable} ([{SyncColumns.SourceItemId}])
+    WHERE [{SyncColumns.SourceItemId}] IS NOT NULL;
 END";
         command.Parameters.Add("@tableName", SqlDbType.NVarChar, 255).Value = SafeTable;
         command.Parameters.Add("@indexName", SqlDbType.NVarChar, 128).Value = indexName;

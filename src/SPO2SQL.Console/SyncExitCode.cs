@@ -7,9 +7,31 @@ namespace SPO2SQL;
 /// </summary>
 public sealed class SyncExitCode
 {
+    /// <summary>Run completed successfully.</summary>
+    public const int Success = 0;
+
+    /// <summary>Generic failure (including cancellation).</summary>
+    public const int GenericFailure = 1;
+
+    /// <summary>Invalid configuration (options, legacy XML, SQL encryption policy).</summary>
+    public const int ConfigurationFailure = 2;
+
+    /// <summary>Startup health checks failed.</summary>
+    public const int HealthCheckFailure = 3;
+
+    /// <summary>Sync ran, but one or more lists failed. Successful lists are committed.</summary>
+    public const int PartialFailure = 4;
+
     private int _value;
 
     public int Value => Volatile.Read(ref _value);
 
-    public void Fail() => Interlocked.CompareExchange(ref _value, 1, 0);
+    public void Fail() => Fail(GenericFailure);
+
+    /// <summary>Records the first failure code; subsequent calls are ignored.</summary>
+    public void Fail(int exitCode)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(exitCode, 1);
+        Interlocked.CompareExchange(ref _value, exitCode, Success);
+    }
 }

@@ -1,3 +1,5 @@
+using System.Reflection;
+using System.Security.Cryptography.X509Certificates;
 using Microsoft.Data.SqlClient;
 using SPO2SQL.Configuration;
 using SPO2SQL.Logging;
@@ -41,8 +43,14 @@ public sealed class Application : BackgroundService
 
         if (_logger.IsEnabled(LogLevel.Information))
         {
+            // Single version source: Directory.Build.props (assembly
+            // informational version). The Application:Version option remains
+            // as a fallback for unconventional builds.
+            string version = typeof(Application).Assembly
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+                ?? _appOptions.Version;
             _logger.LogInformation("═══════════════════════════════════════════════════════════");
-            _logger.LogInformation("  {AppName} v{Version}", _appOptions.Name, _appOptions.Version);
+            _logger.LogInformation("  {AppName} v{Version}", _appOptions.Name, version);
             _logger.LogInformation("═══════════════════════════════════════════════════════════");
         }
 
@@ -76,6 +84,10 @@ public sealed class Application : BackgroundService
                     "CertificatePath for app-only authentication, which is required by MFA/Azure AD " +
                     "Conditional Access policies.");
             }
+            else
+            {
+                LogCertificateExpiryWarning(settings);
+            }
 
             if (_appOptions.EnableHealthChecks)
             {
@@ -91,12 +103,38 @@ public sealed class Application : BackgroundService
                     settings.EnableMetrics);
             }
 
+            if (_appOptions.ValidateOnly)
+            {
+                await ValidateConfiguredListsAsync(settings, stoppingToken).ConfigureAwait(false);
+                _logger.LogInformation("Validation-only mode completed successfully; no data was synchronized.");
+                return;
+            }
+
             await RefreshSQLLists.SPOtoSQLUpdateAsync(
                 settings: settings,
                 daily: _appOptions.DailyMode,
                 cancellationToken: stoppingToken).ConfigureAwait(false);
 
             _logger.LogInformation("SharePoint to SQL synchronization completed successfully");
+        }
+        catch (SyncPartialFailureException ex)
+        {
+            _logger.LogError(
+                ex,
+                "Synchronization partially failed: {Failed} of {Total} list(s) failed. Successful lists are committed; fix the failing list(s) and re-run.",
+                ex.FailedLists,
+                ex.TotalLists);
+            _exitCode.Fail(SyncExitCode.PartialFailure);
+        }
+        catch (StartupConfigurationException ex)
+        {
+            _logger.LogError(ex, "Startup configuration is invalid: {Message}", ex.Message);
+            _exitCode.Fail(SyncExitCode.ConfigurationFailure);
+        }
+        catch (HealthCheckFailedException ex)
+        {
+            _logger.LogError(ex, "Startup health checks failed: {Message}", ex.Message);
+            _exitCode.Fail(SyncExitCode.HealthCheckFailure);
         }
         catch (OperationCanceledException)
         {
@@ -113,6 +151,12 @@ public sealed class Application : BackgroundService
             _lifetime.StopApplication();
         }
     }
+
+    private sealed class StartupConfigurationException(string message, Exception? innerException = null)
+        : InvalidOperationException(message, innerException);
+
+    private sealed class HealthCheckFailedException(string message)
+        : InvalidOperationException(message);
 
     private void LogConfigurationSummary()
     {
@@ -154,7 +198,10 @@ public sealed class Application : BackgroundService
         CertificatePath = _sharePointOptions.CertificatePath,
         CertificatePassword = _sharePointOptions.CertificatePassword,
         CommandTimeoutSeconds = _sqlOptions.CommandTimeoutSeconds,
+        SoftDeleteRetentionDays = _sqlOptions.SoftDeleteRetentionDays,
         BatchSize = _sqlOptions.BatchSize,
+        SharePointPageSize = _sqlOptions.SharePointPageSize ?? _sqlOptions.BatchSize,
+        SqlBulkCopyBatchSize = _sqlOptions.SqlBulkCopyBatchSize ?? _sqlOptions.BatchSize,
         MaxRetries = _sharePointOptions.MaxRetries,
         InitialRetryDelayMs = _sharePointOptions.InitialRetryDelayMs,
         EnableMetrics = _appOptions.EnableMetrics,
@@ -177,17 +224,106 @@ public sealed class Application : BackgroundService
             configPath = Path.Combine(AppContext.BaseDirectory, configPath);
         }
 
-        if (File.Exists(configPath))
+        // Fail fast: the legacy XML drives every list/column mapping, so a
+        // missing or unparsable file is a startup configuration error, not a
+        // mid-run surprise.
+        if (!File.Exists(configPath))
         {
-            XmlConfig.ConfigurationReader.SetConfigPath(configPath);
-            if (_logger.IsEnabled(LogLevel.Information))
+            throw new StartupConfigurationException(
+                $"Legacy configuration file not found at '{configPath}'. " +
+                "Set Application:LegacyConfigPath to the deployed UserConfig.xml.");
+        }
+
+        XmlConfig.ConfigurationReader.SetConfigPath(configPath);
+
+        Dictionary<string, XmlConfig.ListConfiguration>? configurations;
+        try
+        {
+            configurations = XmlConfig.ConfigurationReader.GetListConfigurations();
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new StartupConfigurationException(
+                $"Legacy configuration '{configPath}' could not be parsed: {ex.Message}", ex);
+        }
+
+        if (configurations == null || configurations.Count == 0 ||
+            configurations.Values.All(list => list.Ignore))
+        {
+            throw new StartupConfigurationException(
+                $"Legacy configuration '{configPath}' defines no active lists.");
+        }
+
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation(
+                "Legacy config loaded from: {ConfigPath} ({ActiveLists} active list(s))",
+                configPath,
+                configurations.Values.Count(list => !list.Ignore));
+        }
+    }
+
+    private void LogCertificateExpiryWarning(SyncSettings settings)
+    {
+        try
+        {
+            using var certificate = X509CertificateLoader.LoadPkcs12FromFile(
+                settings.CertificatePath ?? string.Empty,
+                string.IsNullOrWhiteSpace(settings.CertificatePassword) ? null : settings.CertificatePassword);
+
+            DateTime expiresUtc = certificate.NotAfter.ToUniversalTime();
+            if (expiresUtc < DateTime.UtcNow.AddDays(30))
             {
-                _logger.LogInformation("Legacy config path set to: {ConfigPath}", configPath);
+                _logger.LogWarning(
+                    "App-only certificate expires in {DaysRemaining} day(s) on {ExpiryUtc:yyyy-MM-dd}. Rotate it before then.",
+                    (int)(expiresUtc - DateTime.UtcNow).TotalDays,
+                    expiresUtc);
             }
         }
-        else
+        catch (Exception ex)
         {
-            _logger.LogWarning("Legacy UserConfig.xml not found at: {ConfigPath}", configPath);
+            // Options validation already rejects unloadable certificates; this
+            // is a belt-and-braces warning path only.
+            _logger.LogWarning(ex, "Could not load app-only certificate to check its expiry.");
+        }
+    }
+
+    private async Task ValidateConfiguredListsAsync(SyncSettings settings, CancellationToken cancellationToken)
+    {
+        using var spoUser = SPOUserFactory.Create(settings);
+        var checker = new HealthChecker();
+
+        var configurations = XmlConfig.ConfigurationReader.GetListConfigurations() ?? [];
+        var failures = new List<string>();
+
+        foreach ((string listName, XmlConfig.ListConfiguration listConfig) in configurations
+                     .Where(kvp => !kvp.Value.Ignore))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string listUrl = $"{settings.SiteUrl.TrimEnd('/')}/{listConfig.SharepointList.TrimStart('/')}";
+
+            HealthChecker.HealthCheckResult result = await checker
+                .ValidateListAccessAsync(spoUser, listUrl, listName, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (result.IsHealthy)
+            {
+                if (_logger.IsEnabled(LogLevel.Information))
+                {
+                    _logger.LogInformation("Validation-only: list '{ListName}' is accessible.", listName);
+                }
+            }
+            else
+            {
+                failures.AddRange(result.Errors.Select(error => $"List '{listName}': {error}"));
+            }
+        }
+
+        if (failures.Count > 0)
+        {
+            throw new HealthCheckFailedException(
+                "List access validation failed: " + string.Join("; ", failures));
         }
     }
 
@@ -220,7 +356,7 @@ public sealed class Application : BackgroundService
 
             if (!result.IsHealthy)
             {
-                throw new InvalidOperationException(
+                throw new HealthCheckFailedException(
                     "Startup health checks failed: " + string.Join("; ", result.Errors));
             }
         }
@@ -247,7 +383,7 @@ public sealed class Application : BackgroundService
 
         if (!encryptionEnabled || trustsServerCertificate)
         {
-            throw new InvalidOperationException(
+            throw new StartupConfigurationException(
                 "SQL encryption enforcement requires Encrypt=true and TrustServerCertificate=false.");
         }
     }

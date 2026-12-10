@@ -96,6 +96,55 @@ public class ListItemDataReaderTests
     }
 
     [Fact]
+    public void GetFieldType_WithColumns_ReportsMappedClrTypes()
+    {
+        using var reader = new ListItemDataReader(
+            [],
+            [("Title", "Title"), ("Amount", "Amount"), ("Owner", "OwnerId")],
+            Snapshot,
+            [
+                new SqlColumn("Title", "[nvarchar](100)"),
+                new SqlColumn("Amount", "[decimal](18,2)"),
+                new SqlColumn("Owner", "[int]")
+            ]);
+
+        reader.GetFieldType(2).Should().Be<string>();
+        reader.GetFieldType(3).Should().Be<decimal>();
+        reader.GetFieldType(4).Should().Be<int>();
+        reader.GetDataTypeName(3).Should().Be("Decimal");
+    }
+
+    [Fact]
+    public void GetFieldType_WithoutColumns_ReportsObject()
+    {
+        using var reader = new ListItemDataReader([], [("Title", "Title")], Snapshot);
+
+        reader.GetFieldType(2).Should().Be<object>();
+    }
+
+    [Fact]
+    public void Read_WithColumns_CoercesValuesToDeclaredTypes()
+    {
+        var item = new FakeSyncItem(7, new Dictionary<string, object>
+        {
+            ["Amount"] = 1.5d,
+            ["OwnerId"] = "42"
+        });
+        using var reader = new ListItemDataReader(
+            [item],
+            [("Amount", "Amount"), ("Owner", "OwnerId")],
+            Snapshot,
+            [
+                new SqlColumn("Amount", "[decimal](18,2)"),
+                new SqlColumn("Owner", "[int]")
+            ]);
+
+        reader.Read().Should().BeTrue();
+        reader.GetValue(2).Should().Be(1.5m);
+        reader.GetValue(3).Should().Be(42);
+    }
+
+    [Fact]
     public void ConvertFieldValue_ThroughSQLInteraction_IsShared()
     {
         // Guards that the reader and the DataTable path use the same conversion rules.

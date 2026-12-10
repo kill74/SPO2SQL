@@ -151,6 +151,59 @@ WHERE object_id = OBJECT_ID(@table) AND name = @index";
         indexCommand.Parameters.AddWithValue("@index", $"IX_{table}_SourceItemId");
         object? indexCount = await indexCommand.ExecuteScalarAsync();
         Convert.ToInt32(indexCount, System.Globalization.CultureInfo.InvariantCulture).Should().Be(1);
+
+        await using SqlCommand uniqueCommand = connection.CreateCommand();
+        uniqueCommand.CommandText = @"
+SELECT is_unique FROM sys.indexes
+WHERE object_id = OBJECT_ID(@table) AND name = @index";
+        uniqueCommand.Parameters.AddWithValue("@table", $"[{table}]");
+        uniqueCommand.Parameters.AddWithValue("@index", $"IX_{table}_SourceItemId");
+        object? isUnique = await uniqueCommand.ExecuteScalarAsync();
+        Convert.ToInt32(isUnique, System.Globalization.CultureInfo.InvariantCulture).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Retention_AndSyncRunHistory_Work()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Retention";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        await ApplyAsync(store, Request(T1, T1, Item(1, "one", 10m), Item(2, "two", 20m)) with { FullSync = true });
+        await ApplyAsync(store, Request(T2, T2, Item(2, "two", 20m)) with { FullSync = true });
+
+        // Retention window not yet reached: soft-deleted row is kept.
+        (await store.DeleteExpiredSoftDeletedAsync(30, T2, CancellationToken.None)).Should().Be(0);
+        (await GetRowsAsync(connection, table)).Should().HaveCount(2);
+
+        // Past the window: the soft-deleted row is hard-deleted.
+        (await store.DeleteExpiredSoftDeletedAsync(30, T2.AddDays(31), CancellationToken.None)).Should().Be(1);
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().ContainSingle();
+        rows[0].SourceItemId.Should().Be(2);
+
+        var runId = Guid.NewGuid();
+        await store.RecordSyncRunAsync(new SyncRunRecord(
+            runId, table, "RetentionList", "Full", "Completed",
+            ItemsRead: 1, ItemsUpdated: 1, ItemsInserted: 0, SoftDeleted: 1,
+            StartedUtc: T2, CompletedUtc: T2.AddSeconds(2), DurationMs: 2000, Error: null),
+            CancellationToken.None);
+
+        await using SqlCommand command = connection.CreateCommand();
+        command.CommandText = @"
+SELECT [Status], [ItemsUpdated], [DurationMs] FROM [SyncRuns] WHERE [RunId] = @runId";
+        command.Parameters.AddWithValue("@runId", runId);
+        await using SqlDataReader reader = await command.ExecuteReaderAsync();
+        reader.Read().Should().BeTrue();
+        reader.GetString(0).Should().Be("Completed");
+        reader.GetInt32(1).Should().Be(1);
+        reader.GetInt64(2).Should().Be(2000);
     }
 
     [Fact]
@@ -370,5 +423,142 @@ INSERT INTO [{table}] ([Snapshot], [ID], [Title]) VALUES (@snapshot, 7, N'legacy
         rows.Should().ContainSingle();
         rows[0].SourceItemId.Should().Be(7);
         rows[0].Title.Should().Be("legacy");
+    }
+
+    [Fact]
+    public async Task TableStateAndSchemaCache_ReportCheckpoint_AndSkipRecheck()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_TableState";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        (bool existsBefore, DateTime? lastBefore) = await store.GetTableExistsAndLastSyncAsync(CancellationToken.None);
+        existsBefore.Should().BeTrue();
+        lastBefore.Should().BeNull();
+
+        await ApplyAsync(store, Request(T1, T1, Item(1, "one", 10m)) with { FullSync = true });
+
+        (bool existsAfter, DateTime? lastAfter) = await store.GetTableExistsAndLastSyncAsync(CancellationToken.None);
+        existsAfter.Should().BeTrue();
+        lastAfter.Should().Be(T1);
+
+        // A fresh store for the same table hits the ensured-schema cache; the
+        // call must remain a no-op that preserves existing rows.
+        var secondStore = new SqlSyncStore(connection, table, commandTimeoutSeconds: 60);
+        await secondStore.AddMissingColumnsAsync(Columns, CancellationToken.None);
+        await secondStore.AddMissingColumnsAsync(Columns, CancellationToken.None);
+
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().ContainSingle();
+        rows[0].Title.Should().Be("one");
+    }
+
+    private static async IAsyncEnumerable<IReadOnlyList<ISyncItem>> PageStream(params ISyncItem[][] pages)
+    {
+        foreach (ISyncItem[] page in pages)
+        {
+            await Task.Yield();
+            yield return page;
+        }
+    }
+
+    [Fact]
+    public async Task PagedApply_StagesEveryPage_AndAdvancesCheckpoint()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Paged";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        ApplyRequest request = Request(T1, T1) with { FullSync = true };
+        ApplyResult result = await store.ApplyPagedAsync(
+            request,
+            PageStream(
+                [Item(1, "one", 10m), Item(2, "two", 20m)],
+                [Item(3, "three", 30m)]),
+            CancellationToken.None);
+
+        result.Updated.Should().Be(0);
+        result.Inserted.Should().Be(3);
+
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().HaveCount(3);
+        rows[2].Title.Should().Be("three");
+        (await GetCheckpointAsync(connection, table)).Should().Be(T1);
+    }
+
+    [Fact]
+    public async Task PagedApply_WhenStreamFails_RollsBackRowsAndCheckpoint()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_PagedFail";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        static async IAsyncEnumerable<IReadOnlyList<ISyncItem>> FailingStream()
+        {
+            yield return new ISyncItem[] { Item(1, "one", 10m) };
+            await Task.Yield();
+            throw new InvalidOperationException("stream broke");
+        }
+
+        ApplyRequest request = Request(T1, T1) with { FullSync = true };
+        Func<Task> act = () => store.ApplyPagedAsync(request, FailingStream(), CancellationToken.None);
+        await act.Should().ThrowAsync<InvalidOperationException>();
+
+        (await GetRowsAsync(connection, table)).Should().BeEmpty();
+        (await GetCheckpointAsync(connection, table)).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task LargeBatch_AppliesThroughStagingIndex_AndReportsCounts()
+    {
+        if (!_fixture.IsAvailable)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Large";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        // >1000 rows exercises the #staging index path in ApplyAsync.
+        ISyncItem[] items = Enumerable.Range(1, 1005)
+            .Select(i => (ISyncItem)Item(i, $"title-{i}", i))
+            .ToArray();
+
+        ApplyResult first = await ApplyAsync(store, Request(T1, T1, items) with { FullSync = true });
+        first.Updated.Should().Be(0);
+        first.Inserted.Should().Be(1005);
+
+        ISyncItem[] updatedItems = Enumerable.Range(1, 1005)
+            .Select(i => (ISyncItem)Item(i, $"v2-{i}", i))
+            .ToArray();
+
+        ApplyResult second = await ApplyAsync(store, Request(T2, T2, updatedItems));
+        second.Updated.Should().Be(1005);
+        second.Inserted.Should().Be(0);
+
+        List<Row> rows = await GetRowsAsync(connection, table);
+        rows.Should().HaveCount(1005);
+        rows[0].Title.Should().Be("v2-1");
+        rows[^1].Title.Should().Be("v2-1005");
     }
 }

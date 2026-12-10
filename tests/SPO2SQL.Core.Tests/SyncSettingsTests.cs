@@ -7,6 +7,20 @@ namespace SPO2SQL.Core.Tests;
 public class SyncSettingsTests
 {
     [Fact]
+    public void BatchDefaults_AreAll500()
+    {
+        var settings = new SyncSettings
+        {
+            SiteUrl = "https://contoso.sharepoint.com",
+            SqlConnectionString = "Server=.;Database=x;"
+        };
+
+        settings.BatchSize.Should().Be(500);
+        settings.SharePointPageSize.Should().Be(500);
+        settings.SqlBulkCopyBatchSize.Should().Be(500);
+    }
+
+    [Fact]
     public void HasAppOnlyAuth_WithCompleteAppOnlySettings_ReturnsTrue()
     {
         var settings = new SyncSettings
