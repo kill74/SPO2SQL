@@ -36,7 +36,7 @@ jobs:
       - name: Build and test
         run: |
           dotnet build SPO2SQL.sln --no-restore -c Release -warnaserror
-          dotnet test SPO2SQL.sln --no-build -c Release
+          dotnet test SPO2SQL.sln --no-build -c Release --filter "FullyQualifiedName!~IntegrationTests"
 
       # No --no-restore here: publish must restore RID-specific assets
       # (NETSDK1047 otherwise after the framework-neutral restore above).

@@ -39,7 +39,7 @@ jobs:
           # CA1873 logging findings) duplicate the Roslyn analyzers already
           # enforced locally with warnings-as-errors, and were failing this
           # job on style findings rather than security issues.
-          queries: security
+          queries: security-extended
 
       - name: Build
         run: |
