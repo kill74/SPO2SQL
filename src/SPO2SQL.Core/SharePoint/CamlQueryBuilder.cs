@@ -163,46 +163,6 @@ public static class CamlQueryBuilder
 </View>";
     }
 
-    public static string BuildContainsTextQuery(string fieldName, string value)
-    {
-        if (string.IsNullOrWhiteSpace(fieldName))
-        {
-            throw new ArgumentException("Field name cannot be empty.", nameof(fieldName));
-        }
-
-        ArgumentNullException.ThrowIfNull(value);
-
-        return $@"<View>
-    <Query>
-        <Where>
-            <Contains>
-                <FieldRef Name='{EscapeXmlValue(fieldName)}' />
-                <Value Type='Text'>{EscapeXmlValue(value)}</Value>
-            </Contains>
-        </Where>
-    </Query>
-</View>";
-    }
-
-    public static string BuildEqualNumberQuery(string fieldName, decimal value)
-    {
-        if (string.IsNullOrWhiteSpace(fieldName))
-        {
-            throw new ArgumentException("Field name cannot be empty.", nameof(fieldName));
-        }
-
-        return $@"<View>
-    <Query>
-        <Where>
-            <Eq>
-                <FieldRef Name='{EscapeXmlValue(fieldName)}' />
-                <Value Type='Number'>{EscapeXmlValue(value.ToString(CultureInfo.InvariantCulture))}</Value>
-            </Eq>
-        </Where>
-    </Query>
-</View>";
-    }
-
     public static string BuildAndQuery(params string[] fieldConditions)
     {
         if (fieldConditions == null || fieldConditions.Length == 0)

@@ -355,6 +355,99 @@ public static class ConfigurationReader
         }
     }
 
+    /// <summary>Destination names managed by the synchronizer; user columns may not reuse them.</summary>
+    private static readonly HashSet<string> TechnicalColumnNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Snapshot", "SourceItemId", "IsDeleted", "DeletedUtc", "SyncRunId"
+    };
+
+    /// <summary>
+    /// Validates parsed list configurations semantically (paths present,
+    /// no duplicate or technical-column destination names). Returns human
+    /// readable errors; an empty list means the configuration is usable.
+    /// Called at startup so a broken XML file is a configuration error
+    /// (exit 2), never a mid-run surprise.
+    /// </summary>
+    public static IReadOnlyList<string> ValidateListConfigurations(
+        IReadOnlyDictionary<string, ListConfiguration> configurations)
+    {
+        ArgumentNullException.ThrowIfNull(configurations);
+
+        var errors = new List<string>();
+        foreach ((string key, ListConfiguration list) in configurations)
+        {
+            if (list.Ignore)
+            {
+                continue;
+            }
+
+            string label = string.IsNullOrWhiteSpace(list.Name) ? key : list.Name;
+
+            if (string.IsNullOrWhiteSpace(list.Name))
+            {
+                errors.Add($"List '{key}' has an empty name.");
+            }
+
+            if (string.IsNullOrWhiteSpace(list.SharepointList))
+            {
+                errors.Add($"List '{label}' has no 'sharepointlist' path.");
+            }
+
+            errors.AddRange(ValidateColumnMappings(list.Columns, $"list '{label}'"));
+        }
+
+        return errors;
+    }
+
+    /// <summary>Validates one column-mapping set (per-list or global SelectColumns).</summary>
+    public static IReadOnlyList<string> ValidateColumnMappings(
+        IReadOnlyDictionary<string, ColumnMapping>? mappings,
+        string context)
+    {
+        var errors = new List<string>();
+        if (mappings == null)
+        {
+            return errors;
+        }
+
+        foreach ((string key, ColumnMapping mapping) in mappings)
+        {
+            if (mapping.Ignore)
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(mapping.Source))
+            {
+                errors.Add($"Column mapping '{key}' in {context} has an empty source field.");
+            }
+
+            if (string.IsNullOrWhiteSpace(mapping.Destination))
+            {
+                errors.Add($"Column mapping '{key}' in {context} has an empty destination column.");
+            }
+            else if (TechnicalColumnNames.Contains(mapping.Destination.Trim()))
+            {
+                errors.Add(
+                    $"Column mapping '{key}' in {context} uses destination '{mapping.Destination.Trim()}', " +
+                    "which is managed by the synchronizer.");
+            }
+        }
+
+        var duplicates = mappings.Values
+            .Where(mapping => !mapping.Ignore && !string.IsNullOrWhiteSpace(mapping.Destination))
+            .GroupBy(mapping => mapping.Destination.Trim(), StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() > 1)
+            .Select(group => group.Key);
+
+        foreach (string duplicate in duplicates)
+        {
+            errors.Add($"Duplicate destination column '{duplicate}' in {context}.");
+        }
+
+        return errors;
+    }
+
     private static Dictionary<string, ColumnMapping>? GetListColumns(XmlNode listNode)
     {
         var columnNodes = listNode.SelectNodes(".//Columns/column");

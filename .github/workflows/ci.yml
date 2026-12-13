@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main, master ]
 
+permissions:
+  contents: read
+
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: true
   DOTNET_NOLOGO: true
@@ -21,17 +24,17 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Setup .NET 10.0
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.x'
 
       - name: Cache NuGet packages
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.nuget/packages
           key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/Directory.Build.props') }}
@@ -48,31 +51,46 @@ jobs:
         run: dotnet format --verify-no-changes --no-restore
 
       - name: Run tests with coverage
-        run: dotnet test --no-build --collect:"XPlat Code Coverage" --results-directory:./TestResults/ --filter "FullyQualifiedName!~IntegrationTests"
+        run: dotnet test --no-build --collect:"XPlat Code Coverage" --results-directory:./TestResults/ --filter "FullyQualifiedName!~IntegrationTests&FullyQualifiedName!~LiveTests"
 
       - name: Upload coverage reports
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: coverage-reports
+          name: coverage-reports-${{ matrix.os }}
           path: ./TestResults/
           retention-days: 14
 
-      # Ratchet gate: overall line coverage is currently ~9% because most
-      # SharePoint-bound code cannot run offline. Fail below 7% and raise
-      # this threshold as coverage improves; do not lower it.
-      - name: Enforce minimum line coverage (7%)
+      # Per-assembly coverage ratchet. Cobertura files overlap (every test
+      # project emits Core coverage), so lines are merged per package by
+      # (source path) + file + line number, counting class-level lines only.
+      # Thresholds are ratchets just below the observed merged rates
+      # (Core ~27%, Console ~19% at introduction); raise, never lower.
+      - name: Enforce per-assembly line coverage
         shell: pwsh
         run: |
-          $files = Get-ChildItem -Recurse -Filter '*.cobertura.xml' TestResults
-          $valid = 0; $covered = 0
-          foreach ($file in $files) {
+          $thresholds = @{ 'SPO2SQL.Core' = 25; 'SPO2SQL.Console' = 15 }
+          $merged = @{}
+          foreach ($file in (Get-ChildItem -Recurse -Filter '*.cobertura.xml' TestResults)) {
             [xml]$xml = Get-Content $file.FullName
-            $valid += [int]$xml.coverage.'lines-valid'
-            $covered += [int]$xml.coverage.'lines-covered'
+            $src = ([string]$xml.coverage.sources.source).TrimEnd('/')
+            foreach ($pkg in @($xml.coverage.packages.package)) {
+              $m = if ($merged.ContainsKey($pkg.name)) { $merged[$pkg.name] } else { @{} }
+              foreach ($cls in @($pkg.classes.class)) {
+                foreach ($line in @($cls.lines.line)) {
+                  $key = "$src/$($cls.filename):$($line.number)"; $hits = [int]$line.hits
+                  if (-not $m.ContainsKey($key) -or $hits -gt $m[$key]) { $m[$key] = $hits }
+                }
+              }
+              $merged[$pkg.name] = $m
+            }
           }
-          $rate = if ($valid -gt 0) { [math]::Round(100.0 * $covered / $valid, 1) } else { 0 }
-          Write-Host "Line coverage: $covered/$valid = $rate% (threshold 7%)"
-          if ($rate -lt 7) { throw "Line coverage $rate% is below the 7% ratchet threshold." }
+          foreach ($name in $merged.Keys) {
+            $valid = $merged[$name].Count
+            $covered = @($merged[$name].Values | Where-Object { $_ -gt 0 }).Count
+            $rate = if ($valid) { [math]::Round(100.0 * $covered / $valid, 1) } else { 0 }
+            Write-Host "$name : $covered/$valid = $rate% (threshold $($thresholds[$name])%)"
+            if ($thresholds.ContainsKey($name) -and $rate -lt $thresholds[$name]) { throw "$name coverage $rate% is below the ratchet threshold." }
+          }
 
       - name: Audit NuGet packages
         run: dotnet restore --force /p:NuGetAudit=true /p:NuGetAuditMode=all /p:NuGetAuditLevel=moderate
@@ -83,10 +101,10 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup .NET 10.0
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.x'
 

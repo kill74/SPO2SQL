@@ -12,8 +12,6 @@ namespace SPO2SQL.SharePoint;
 
 public class SPOList : Context
 {
-    private static readonly string[] s_nullArray = ["NULL"];
-
     private List? _list;
     private string? _camlQueryViewXml;
     private RetryPolicy? _retryPolicy;
@@ -27,11 +25,7 @@ public class SPOList : Context
 
     public string Name { get; set; } = string.Empty;
 
-    /// <summary>
-    /// All items returned by the query, across every SharePoint page.
-    /// </summary>
-    public IReadOnlyList<ListItem> ItemCollection { get; private set; } = Array.Empty<ListItem>();
-
+    /// <summary>Fields of the list, populated by <see cref="LoadListMetadataAsync"/>.</summary>
     public FieldCollection Fields { get; set; } = null!;
 
     /// <summary>
@@ -161,34 +155,6 @@ public class SPOList : Context
         }
     }
 
-    /// <summary>
-    /// Loads every item into <see cref="ItemCollection"/>. Retained for
-    /// callers that need random access; the sync pipeline streams via
-    /// <see cref="ReadPagesAsync"/> instead to bound memory on large lists.
-    /// </summary>
-    public async Task BuildAsync(CancellationToken cancellationToken = default)
-    {
-        try
-        {
-            await LoadListMetadataAsync(cancellationToken).ConfigureAwait(false);
-
-            var items = new List<ListItem>();
-            await foreach (List<ListItem> page in ReadPagesAsync(cancellationToken).ConfigureAwait(false))
-            {
-                items.AddRange(page);
-            }
-
-            ItemCollection = items;
-
-            Logger.LogDebug($"Successfully loaded {ItemCollection.Count} items from list '{Name}'");
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError($"Failed to build list '{Name}'", ex);
-            throw;
-        }
-    }
-
     private CamlQuery BuildCamlQuery()
     {
         if (!string.IsNullOrEmpty(CAMLQuery))
@@ -251,87 +217,5 @@ public class SPOList : Context
         return effective.Count > 0 ? effective : null;
     }
 
-    public ListItem GetItemById(int id) =>
-        ItemCollection.FirstOrDefault(item => item.Id == id)
-        ?? throw new InvalidOperationException($"Item with ID {id} was not loaded from list '{Name}'.");
 
-    public void PrintItemProperties(ListItem item)
-    {
-        try
-        {
-            if (item == null)
-            {
-                Logger.LogWarning("Cannot print properties of a null list item");
-                return;
-            }
-
-            if (Fields == null || Fields.Count == 0)
-            {
-                Logger.LogWarning($"No fields available in list '{Name}' to print");
-                return;
-            }
-
-            StringBuilder sb = new StringBuilder();
-            sb.AppendLine("Field|InternalName|Value|CanBeDeleted|Hidden|FieldType|ReadOnly|FromBaseType|Required|ItemValueType");
-
-            foreach (Field field in (IEnumerable<Field>)Fields)
-            {
-                try
-                {
-                    object fieldValue = item[field.InternalName];
-                    string formattedValue = FormatFieldOutput(field, fieldValue);
-                    sb.AppendLine(CultureInfo.InvariantCulture, $"{field.Title}|{field.InternalName}|{formattedValue}|{field.CanBeDeleted}|{field.Hidden}|{field.TypeAsString}|{field.ReadOnlyField}|{field.FromBaseType}|{field.Required}|{fieldValue?.GetType().Name ?? "NULL"}");
-                }
-                catch (Exception ex)
-                {
-                    Logger.LogWarning($"Could not retrieve value for field '{field.Title}': {ex.Message}");
-                    sb.AppendLine(CultureInfo.InvariantCulture, $"{field.Title}|{field.InternalName}|ERROR|{field.CanBeDeleted}|{field.Hidden}|{field.TypeAsString}|{field.ReadOnlyField}|{field.FromBaseType}|{field.Required}|ERROR");
-                }
-            }
-
-            Logger.Log(1, sb.ToString());
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError("Failed to print item properties", ex);
-        }
-    }
-
-    private static string FormatFieldOutput(Field field, object value)
-    {
-        if (value == null)
-        {
-            return "NULL";
-        }
-
-        try
-        {
-            if (value is FieldLookupValue lookupValue)
-            {
-                return lookupValue?.LookupValue ?? "NULL";
-            }
-
-            if (value is FieldUserValue userValue)
-            {
-                return userValue?.LookupValue ?? "NULL";
-            }
-
-            if (value is FieldLookupValue[] lookupArray)
-            {
-                return string.Join("; ", lookupArray?.Select(v => v?.LookupValue ?? "?") ?? s_nullArray);
-            }
-
-            if (value is FieldUserValue[] userArray)
-            {
-                return string.Join("; ", userArray?.Select(v => v?.LookupValue ?? "?") ?? s_nullArray);
-            }
-
-            return value?.ToString() ?? "NULL";
-        }
-        catch (Exception ex)
-        {
-            Logger.LogDebug($"Error formatting field value: {ex.Message}");
-            return "ERROR";
-        }
-    }
 }

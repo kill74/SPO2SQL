@@ -54,4 +54,87 @@ public class SyncMetricsTests
         measurements.Should().Contain(x => x.Name == "spo2sql.items.failed" && x.Value == 1);
         measurements.Should().Contain(x => x.Name == "spo2sql.sync.duration" && x.Value > 0);
     }
+
+    [Fact]
+    public void RecordFailure_EmitsFailedCounterAndDuration()
+    {
+        var measurements = new List<(string Name, double Value)>();
+
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, meterListener) =>
+            {
+                if (instrument.Meter.Name == SyncMetrics.MeterName)
+                {
+                    meterListener.EnableMeasurementEvents(instrument);
+                }
+            }
+        };
+
+        listener.SetMeasurementEventCallback<int>((instrument, measurement, _, _) =>
+            measurements.Add((instrument.Name, measurement)));
+        listener.SetMeasurementEventCallback<double>((instrument, measurement, _, _) =>
+            measurements.Add((instrument.Name, measurement)));
+        listener.Start();
+
+        try
+        {
+            var statistics = new OperationStatistics
+            {
+                StartTime = DateTime.UtcNow.AddSeconds(-5),
+                EndTime = DateTime.UtcNow,
+                TotalItemsProcessed = 3,
+                FailedUpdates = 3
+            };
+
+            SyncMetrics.RecordFailure(statistics, "Invoices", incremental: false);
+        }
+        finally
+        {
+            listener.Dispose();
+        }
+
+        measurements.Should().Contain(x => x.Name == "spo2sql.lists.failed" && x.Value == 1);
+        measurements.Should().Contain(x => x.Name == "spo2sql.sync.duration" && x.Value > 0);
+        measurements.Should().NotContain(x => x.Name == "spo2sql.lists.synced");
+    }
+
+    [Fact]
+    public void SetCheckpointAge_PublishesGaugeMeasurement()
+    {
+        var measurements = new List<(string Name, double Value)>();
+
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, meterListener) =>
+            {
+                if (instrument.Meter.Name == SyncMetrics.MeterName)
+                {
+                    meterListener.EnableMeasurementEvents(instrument);
+                }
+            }
+        };
+
+        listener.SetMeasurementEventCallback<double>((instrument, measurement, _, _) =>
+            measurements.Add((instrument.Name, measurement)));
+        listener.Start();
+
+        try
+        {
+            SyncMetrics.SetCheckpointAge("GaugeProbeList", TimeSpan.FromSeconds(42));
+            listener.RecordObservableInstruments();
+        }
+        finally
+        {
+            listener.Dispose();
+        }
+
+        measurements.Should().Contain(x => x.Name == "spo2sql.checkpoint.age" && x.Value == 42);
+    }
+
+    [Fact]
+    public void Version_IsNotEmpty()
+    {
+        SyncMetrics.Version.Should().NotBeNullOrWhiteSpace();
+    }
 }

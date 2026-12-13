@@ -11,6 +11,9 @@ public class HealthChecker
     /// <summary>CSOM request timeout in seconds for SharePoint probes.</summary>
     public int TimeoutSeconds { get; set; } = 120;
 
+    /// <summary>Probe SQL with Entra ID tokens instead of connection-string credentials.</summary>
+    public bool UseAzureIdentity { get; set; }
+
     public class HealthCheckResult
     {
         public bool IsHealthy { get; set; } = true;
@@ -174,8 +177,8 @@ public class HealthChecker
                 return;
             }
 
-            await using var connection = new SqlConnection(sqlConnectionString);
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var connection = await SqlServer.SqlConnectionFactory.CreateOpenConnectionAsync(
+                sqlConnectionString, UseAzureIdentity, cancellationToken).ConfigureAwait(false);
 
             if (_verbosity >= 3)
             {

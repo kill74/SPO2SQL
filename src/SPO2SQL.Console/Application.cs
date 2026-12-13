@@ -18,6 +18,7 @@ public sealed class Application : BackgroundService
     private readonly ApplicationOptions _appOptions;
     private readonly SharePointOptions _sharePointOptions;
     private readonly SqlOptions _sqlOptions;
+    private readonly AlertNotifier _alertNotifier;
 
     public Application(
         ILogger<Application> logger,
@@ -36,6 +37,10 @@ public sealed class Application : BackgroundService
         _appOptions = appOptions.Value;
         _sharePointOptions = sharePointOptions.Value;
         _sqlOptions = sqlOptions.Value;
+        _alertNotifier = new AlertNotifier(
+            new HttpClient { Timeout = Timeout.InfiniteTimeSpan },
+            _appOptions.AlertWebhookUrl,
+            loggerFactory.CreateLogger<AlertNotifier>());
     }
 
     public override Task StartAsync(CancellationToken cancellationToken)
@@ -84,12 +89,20 @@ public sealed class Application : BackgroundService
             _logger.LogInformation("Starting SharePoint to SQL synchronization...");
 
             SyncSettings settings = BuildSyncSettings();
+
+            if (ValidateAuthenticationMode(settings.HasAppOnlyAuth, _appOptions.AllowLegacyAuthentication)
+                is string authError)
+            {
+                throw new StartupConfigurationException(authError);
+            }
+
             ConfigureLegacyBridge(settings);
 
             if (!settings.HasAppOnlyAuth)
             {
                 _logger.LogWarning(
-                    "Using legacy username/password authentication. Configure TenantId, ClientId and " +
+                    "Using legacy username/password authentication (explicitly allowed by " +
+                    "Application:AllowLegacyAuthentication). Configure TenantId, ClientId and " +
                     "CertificatePath for app-only authentication, which is required by MFA/Azure AD " +
                     "Conditional Access policies.");
             }
@@ -127,6 +140,7 @@ public sealed class Application : BackgroundService
             await RefreshSQLLists.SPOtoSQLUpdateAsync(
                 settings: settings,
                 daily: _appOptions.DailyMode,
+                listFilter: _appOptions.ListFilter,
                 cancellationToken: stoppingToken).ConfigureAwait(false);
 
             _completed = true;
@@ -140,16 +154,30 @@ public sealed class Application : BackgroundService
                 "Synchronization partially failed: {Failed} of {Total} list(s) failed. Successful lists are committed; fix the failing list(s) and re-run.",
                 ex.FailedLists,
                 ex.TotalLists);
+            await _alertNotifier.NotifyFailureAsync(
+                SyncExitCode.PartialFailure, _appOptions.Name, ex.Message, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (SPO2SQL.SqlServer.SyncLockHeldException ex)
+        {
+            _exitCode.Fail(SyncExitCode.AlreadyRunning);
+            _logger.LogWarning(
+                "Another SPO2SQL run is already syncing: {Message}", ex.Message);
+            await _alertNotifier.NotifyFailureAsync(
+                SyncExitCode.AlreadyRunning, _appOptions.Name, ex.Message, CancellationToken.None).ConfigureAwait(false);
         }
         catch (StartupConfigurationException ex)
         {
             _exitCode.Fail(SyncExitCode.ConfigurationFailure);
             _logger.LogError(ex, "Startup configuration is invalid: {Message}", ex.Message);
+            await _alertNotifier.NotifyFailureAsync(
+                SyncExitCode.ConfigurationFailure, _appOptions.Name, ex.Message, CancellationToken.None).ConfigureAwait(false);
         }
         catch (HealthCheckFailedException ex)
         {
             _exitCode.Fail(SyncExitCode.HealthCheckFailure);
             _logger.LogError(ex, "Startup health checks failed: {Message}", ex.Message);
+            await _alertNotifier.NotifyFailureAsync(
+                SyncExitCode.HealthCheckFailure, _appOptions.Name, ex.Message, CancellationToken.None).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -160,6 +188,8 @@ public sealed class Application : BackgroundService
         {
             _exitCode.Fail();
             _logger.LogError(ex, "Application failed with error: {Message}", ex.Message);
+            await _alertNotifier.NotifyFailureAsync(
+                SyncExitCode.GenericFailure, _appOptions.Name, ex.Message, CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {
@@ -172,6 +202,24 @@ public sealed class Application : BackgroundService
 
     private sealed class HealthCheckFailedException(string message)
         : InvalidOperationException(message);
+
+    /// <summary>
+    /// Returns an error message when the configured authentication mode is not
+    /// permitted, or null when it is. App-only (certificate) authentication is
+    /// always permitted; legacy username/password requires the explicit
+    /// <c>Application:AllowLegacyAuthentication</c> opt-in.
+    /// </summary>
+    public static string? ValidateAuthenticationMode(bool hasAppOnlyAuth, bool allowLegacyAuthentication) =>
+        !hasAppOnlyAuth && !allowLegacyAuthentication
+            ? "Legacy username/password authentication is disabled. Configure app-only " +
+              "authentication (SharePoint:TenantId, SharePoint:ClientId, SharePoint:CertificatePath) " +
+              "or set Application:AllowLegacyAuthentication=true to opt in explicitly."
+            : null;
+
+    private static bool MatchesListFilter(XmlConfig.ListConfiguration list, string? listFilter) =>
+        string.IsNullOrWhiteSpace(listFilter) ||
+        string.Equals(list.Name, listFilter, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(list.SharepointList.Trim('/'), listFilter.Trim('/'), StringComparison.OrdinalIgnoreCase);
 
     private void LogConfigurationSummary()
     {
@@ -217,6 +265,8 @@ public sealed class Application : BackgroundService
             : null,
         CertificatePassword = _sharePointOptions.CertificatePassword,
         CommandTimeoutSeconds = _sqlOptions.CommandTimeoutSeconds,
+        ApplyCommandTimeoutSeconds = _sqlOptions.ApplyCommandTimeoutSeconds ?? _sqlOptions.CommandTimeoutSeconds,
+        UseAzureIdentityForSql = _sqlOptions.UseAzureIdentity,
         SoftDeleteRetentionDays = _sqlOptions.SoftDeleteRetentionDays,
         AllowEmptyFullSync = _sqlOptions.AllowEmptyFullSync,
         BatchSize = _sqlOptions.BatchSize,
@@ -275,6 +325,27 @@ public sealed class Application : BackgroundService
                 $"Legacy configuration '{configPath}' defines no active lists.");
         }
 
+        // Semantic validation (missing paths, duplicate destinations) is a
+        // startup configuration error, not a mid-run surprise.
+        var validationErrors = ConfigurationReader.ValidateListConfigurations(configurations)
+            .Concat(ConfigurationReader.ValidateColumnMappings(
+                ConfigurationReader.GetSelectedColumns(), "global SelectColumns"))
+            .ToList();
+        if (validationErrors.Count > 0)
+        {
+            throw new StartupConfigurationException(
+                $"Legacy configuration '{configPath}' is invalid: " +
+                string.Join("; ", validationErrors));
+        }
+
+        if (!string.IsNullOrWhiteSpace(_appOptions.ListFilter) &&
+            !configurations.Values.Any(list => !list.Ignore && MatchesListFilter(list, _appOptions.ListFilter)))
+        {
+            throw new StartupConfigurationException(
+                $"Application:ListFilter '{_appOptions.ListFilter}' does not match any active list " +
+                $"(by name or SharePoint path) in '{configPath}'.");
+        }
+
         var collisions = configurations.Values
             .Where(list => !list.Ignore)
             .GroupBy(list => SQLInteraction.ToPascalCase(list.Name, false), StringComparer.OrdinalIgnoreCase)
@@ -325,32 +396,77 @@ public sealed class Application : BackgroundService
     private async Task ValidateConfiguredListsAsync(SyncSettings settings, CancellationToken cancellationToken)
     {
         using var spoUser = SPOUserFactory.Create(settings);
-        var checker = new HealthChecker { TimeoutSeconds = settings.SharePointTimeoutSeconds };
 
         var configurations = XmlConfig.ConfigurationReader.GetListConfigurations() ?? [];
         var failures = new List<string>();
 
         foreach ((string listName, XmlConfig.ListConfiguration listConfig) in configurations
-                     .Where(kvp => !kvp.Value.Ignore))
+                     .Where(kvp => !kvp.Value.Ignore && MatchesListFilter(kvp.Value, _appOptions.ListFilter)))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            string listUrl = $"{settings.SiteUrl.TrimEnd('/')}/{listConfig.SharepointList.TrimStart('/')}";
-
-            HealthChecker.HealthCheckResult result = await checker
-                .ValidateListAccessAsync(spoUser, listUrl, listName, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (result.IsHealthy)
+            try
             {
-                if (_logger.IsEnabled(LogLevel.Information))
+                // Load real list metadata (this also proves list access):
+                // every mapped source field must exist on the list and must
+                // not be Computed (computed fields are never synced).
+                using var spoList = new SPOList
                 {
-                    _logger.LogInformation("Validation-only: list '{ListName}' is accessible.", listName);
+                    Site = listConfig.SharepointList,
+                    SPOUser = spoUser,
+                    Name = listName,
+                    PageSize = settings.SharePointPageSize,
+                    TimeoutSeconds = settings.SharePointTimeoutSeconds,
+                    MaxRetries = settings.MaxRetries,
+                    InitialRetryDelayMs = settings.InitialRetryDelayMs
+                };
+
+                await spoList.LoadListMetadataAsync(cancellationToken).ConfigureAwait(false);
+
+                var listFailures = new List<string>();
+                var mappings = XmlConfig.ConfigurationReader.GetSelectedColumns(listName);
+                if (mappings != null)
+                {
+                    var fieldsByName = new Dictionary<string, Microsoft.SharePoint.Client.Field>(
+                        StringComparer.OrdinalIgnoreCase);
+                    foreach (Microsoft.SharePoint.Client.Field field in spoList.Fields)
+                    {
+                        fieldsByName[field.InternalName] = field;
+                    }
+
+                    foreach (var mapping in mappings.Values.Where(m => !m.Ignore))
+                    {
+                        if (!fieldsByName.TryGetValue(mapping.Source, out var field))
+                        {
+                            listFailures.Add($"mapped field '{mapping.Source}' does not exist on the list");
+                        }
+                        else if (field.TypeAsString == "Computed")
+                        {
+                            listFailures.Add($"mapped field '{mapping.Source}' is Computed and cannot be synced");
+                        }
+                    }
+                }
+
+                if (listFailures.Count == 0)
+                {
+                    if (_logger.IsEnabled(LogLevel.Information))
+                    {
+                        _logger.LogInformation(
+                            "Validation-only: list '{ListName}' is accessible and mapped fields exist.", listName);
+                    }
+                }
+                else
+                {
+                    failures.AddRange(listFailures.Select(error => $"List '{listName}': {error}"));
                 }
             }
-            else
+            catch (OperationCanceledException)
             {
-                failures.AddRange(result.Errors.Select(error => $"List '{listName}': {error}"));
+                throw;
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"List '{listName}': {ex.Message}");
             }
         }
 
@@ -368,7 +484,11 @@ public sealed class Application : BackgroundService
         try
         {
             using var spoUser = SPOUserFactory.Create(settings);
-            var checker = new HealthChecker { TimeoutSeconds = settings.SharePointTimeoutSeconds };
+            var checker = new HealthChecker
+            {
+                TimeoutSeconds = settings.SharePointTimeoutSeconds,
+                UseAzureIdentity = settings.UseAzureIdentityForSql
+            };
 
             var result = await checker.PerformHealthCheckAsync(
                 spoUser,
@@ -426,6 +546,15 @@ public sealed class Application : BackgroundService
         {
             throw new StartupConfigurationException(
                 "SQL encryption enforcement requires Encrypt=true and TrustServerCertificate=false.");
+        }
+
+        if (_sqlOptions.UseAzureIdentity &&
+            (builder.ContainsKey("User ID") || builder.ContainsKey("Password") ||
+             builder.ContainsKey("User Id") || builder.ContainsKey("Pwd")))
+        {
+            throw new StartupConfigurationException(
+                "Sql:UseAzureIdentity=true requires a passwordless connection string: remove User ID/Password " +
+                "(Entra ID tokens are acquired via DefaultAzureCredential).");
         }
     }
 

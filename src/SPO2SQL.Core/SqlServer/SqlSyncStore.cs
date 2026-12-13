@@ -43,6 +43,13 @@ internal sealed record ApplyRequest
 
 internal sealed record ApplyResult(int Updated, int Inserted, int SoftDeleted);
 
+/// <summary>
+/// Thrown when another process is already synchronizing the same destination
+/// table (session applock held). Distinct from a sync failure so the host can
+/// exit 5 ("already running") instead of paging on a partial failure.
+/// </summary>
+internal sealed class SyncLockHeldException(string message) : InvalidOperationException(message);
+
 /// <summary>One durable row of sync history, written after each list apply.</summary>
 internal sealed record SyncRunRecord(
     Guid RunId,
@@ -57,7 +64,9 @@ internal sealed record SyncRunRecord(
     DateTime StartedUtc,
     DateTime? CompletedUtc,
     long DurationMs,
-    string? Error);
+    string? Error,
+    int SkippedFields = 0,
+    int IgnoredFields = 0);
 
 /// <summary>
 /// Owns the SQL Server side of a list synchronization: schema evolution, checkpoint
@@ -66,6 +75,9 @@ internal sealed record SyncRunRecord(
 internal sealed class SqlSyncStore
 {
     private const string SchemaLockResource = "SPO2SQL:Schema";
+
+    /// <summary>Current version of the metadata schema ([Metadata]/[SyncRuns]/[SchemaVersions]).</summary>
+    internal const int CurrentSchemaVersion = 1;
 
     /// <summary>Above this many staged rows, indexing #staging pays for itself in the upsert joins.</summary>
     private const int StagingIndexThreshold = 1000;
@@ -80,6 +92,7 @@ internal sealed class SqlSyncStore
     private readonly SqlConnection _connection;
     private readonly string _tableName;
     private readonly int _commandTimeoutSeconds;
+    private readonly int _applyCommandTimeoutSeconds;
 
     // Session-scoped applock state. Explicitly released on dispose paths:
     // with connection pooling, Dispose() returns the physical session to the
@@ -89,7 +102,11 @@ internal sealed class SqlSyncStore
     private SqlTransaction? _transaction;
     private bool _committed;
 
-    public SqlSyncStore(SqlConnection connection, string tableName, int commandTimeoutSeconds)
+    public SqlSyncStore(
+        SqlConnection connection,
+        string tableName,
+        int commandTimeoutSeconds,
+        int applyCommandTimeoutSeconds = 0)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentException.ThrowIfNullOrWhiteSpace(tableName);
@@ -97,6 +114,10 @@ internal sealed class SqlSyncStore
         _connection = connection;
         _tableName = tableName;
         _commandTimeoutSeconds = commandTimeoutSeconds;
+        // A value <= 0 means "fall back to the general command timeout".
+        _applyCommandTimeoutSeconds = applyCommandTimeoutSeconds > 0
+            ? applyCommandTimeoutSeconds
+            : commandTimeoutSeconds;
     }
 
     public string TableName => _tableName;
@@ -117,7 +138,7 @@ internal sealed class SqlSyncStore
 
         if (result < 0)
         {
-            throw new InvalidOperationException(
+            throw new SyncLockHeldException(
                 $"Another synchronization is already running for table '{_tableName}' " +
                 $"(sp_getapplock returned {result.ToString(CultureInfo.InvariantCulture)}).");
         }
@@ -172,7 +193,18 @@ internal sealed class SqlSyncStore
         // avoids serialising every parallel list on the schema lock below.
         await using (SqlCommand check = CreateCommand())
         {
-            check.CommandText = "SELECT CASE WHEN OBJECT_ID(N'[Metadata]', N'U') IS NULL OR OBJECT_ID(N'[SyncRuns]', N'U') IS NULL THEN 0 ELSE 1 END";
+            // The fast path must also require every object added by later
+            // schema versions, or upgraded databases would never migrate.
+            check.CommandText = @"
+SELECT CASE
+    WHEN OBJECT_ID(N'[Metadata]', N'U') IS NULL
+      OR OBJECT_ID(N'[SyncRuns]', N'U') IS NULL
+      OR OBJECT_ID(N'[SchemaVersions]', N'U') IS NULL
+      OR COL_LENGTH(N'[SyncRuns]', N'SkippedFields') IS NULL
+      OR COL_LENGTH(N'[SyncRuns]', N'IgnoredFields') IS NULL
+      OR NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'[SyncRuns]', N'U') AND name = N'IX_SyncRuns_StartedUtc')
+      OR NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'[SyncRuns]', N'U') AND name = N'IX_SyncRuns_TableName_StartedUtc')
+    THEN 0 ELSE 1 END";
             object? exists = await check.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
             if (Convert.ToInt32(exists, CultureInfo.InvariantCulture) != 0)
             {
@@ -219,9 +251,37 @@ BEGIN
         [StartedUtc] datetime2 NOT NULL,
         [CompletedUtc] datetime2 NULL,
         [DurationMs] bigint NOT NULL,
-        [Error] nvarchar(4000) NULL
+        [Error] nvarchar(4000) NULL,
+        [SkippedFields] int NOT NULL CONSTRAINT [DF_SyncRuns_SkippedFields] DEFAULT (0),
+        [IgnoredFields] int NOT NULL CONSTRAINT [DF_SyncRuns_IgnoredFields] DEFAULT (0)
     );
-END";
+END
+
+IF OBJECT_ID(N'[SchemaVersions]', N'U') IS NULL
+BEGIN
+    CREATE TABLE [SchemaVersions]
+    (
+        [Version] int NOT NULL CONSTRAINT [PK_SchemaVersions] PRIMARY KEY,
+        [AppliedUtc] datetime2 NOT NULL,
+        [Description] nvarchar(400) NULL
+    );
+    INSERT INTO [SchemaVersions] ([Version], [AppliedUtc], [Description])
+    VALUES (1, SYSUTCDATETIME(), N'Metadata + SyncRuns (incl. SkippedFields/IgnoredFields) + SyncRuns indexes');
+END
+
+IF COL_LENGTH(N'[SyncRuns]', N'SkippedFields') IS NULL
+    ALTER TABLE [SyncRuns] ADD [SkippedFields] int NOT NULL
+        CONSTRAINT [DF_SyncRuns_SkippedFields] DEFAULT (0);
+
+IF COL_LENGTH(N'[SyncRuns]', N'IgnoredFields') IS NULL
+    ALTER TABLE [SyncRuns] ADD [IgnoredFields] int NOT NULL
+        CONSTRAINT [DF_SyncRuns_IgnoredFields] DEFAULT (0);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'[SyncRuns]', N'U') AND name = N'IX_SyncRuns_StartedUtc')
+    CREATE INDEX [IX_SyncRuns_StartedUtc] ON [SyncRuns] ([StartedUtc]);
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'[SyncRuns]', N'U') AND name = N'IX_SyncRuns_TableName_StartedUtc')
+    CREATE INDEX [IX_SyncRuns_TableName_StartedUtc] ON [SyncRuns] ([TableName], [StartedUtc]);";
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -481,6 +541,10 @@ SELECT CASE WHEN OBJECT_ID(@TableName, N'U') IS NULL THEN 0 ELSE 1 END,
                 ? await ApplySoftDeleteAsync(request, cancellationToken).ConfigureAwait(false)
                 : 0;
 
+            // Invariant check inside the transaction: a mismatch rolls back
+            // data and checkpoint together instead of committing divergence.
+            await AssertReconciledAsync(request, totalItems, updated, inserted, softDeleted, cancellationToken).ConfigureAwait(false);
+
             await SaveCheckpointAsync(request.Checkpoint, cancellationToken).ConfigureAwait(false);
 
             await _transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -572,6 +636,123 @@ WHERE s.[SourceItemId] IS NOT NULL
       SELECT 1 FROM #staging o
       WHERE o.[SourceItemId] = s.[SourceItemId] AND o.[__seq] > s.[__seq])";
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Verifies the staged set and the active target set agree after the
+    /// upsert (and soft-delete, for full syncs). Uses DISTINCT id sets so
+    /// legacy tables without the unique index (duplicate rows) cannot
+    /// false-positive. Throws — rolling back the apply — on any divergence:
+    /// staged ids missing from the active target, and (full sync only)
+    /// active target ids that were not staged.
+    /// </summary>
+    private async Task AssertReconciledAsync(
+        ApplyRequest request, int totalItems, int updated, int inserted, int softDeleted,
+        CancellationToken cancellationToken)
+    {
+        await using SqlCommand command = CreateCommand(_transaction);
+        command.CommandText = $@"
+SELECT
+  (SELECT COUNT(*) FROM (SELECT DISTINCT [{SyncColumns.SourceItemId}] AS Id FROM #staging
+                          WHERE [{SyncColumns.SourceItemId}] IS NOT NULL) s
+    WHERE NOT EXISTS (SELECT 1 FROM {SafeTable} t
+                       WHERE t.[{SyncColumns.SourceItemId}] = s.Id
+                         AND ISNULL(t.[{SyncColumns.IsDeleted}], 0) = 0)),
+  (SELECT COUNT(*) FROM (SELECT DISTINCT [{SyncColumns.SourceItemId}] AS Id FROM {SafeTable}
+                          WHERE ISNULL([{SyncColumns.IsDeleted}], 0) = 0
+                            AND [{SyncColumns.SourceItemId}] IS NOT NULL) t
+    WHERE NOT EXISTS (SELECT 1 FROM #staging s WHERE s.[{SyncColumns.SourceItemId}] = t.Id));";
+
+        await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        int stagedNotActive = reader.GetInt32(0);
+        int activeNotStaged = reader.GetInt32(1);
+
+        bool reconciled = stagedNotActive == 0 && (!request.FullSync || activeNotStaged == 0);
+        if (!reconciled)
+        {
+            throw new InvalidOperationException(
+                $"Reconciliation failed for '{_tableName}': {stagedNotActive} staged SourceItemId(s) are not active " +
+                $"in the target and {activeNotStaged} active target SourceItemId(s) were not staged " +
+                $"(fullSync={request.FullSync}, itemsRead={totalItems}, updated={updated}, inserted={inserted}, " +
+                $"softDeleted={softDeleted}). Rolling back apply and checkpoint.");
+        }
+
+        Logger.LogInformation(
+            $"[Reconcile] {_tableName}: staged and active SourceItemId sets agree (itemsRead={totalItems}).");
+    }
+
+    /// <summary>
+    /// Fails when an existing destination column's type family differs from
+    /// the resolved mapping. Schema evolution is additive-only, so a drifted
+    /// type can never be fixed automatically: surface it at build time
+    /// instead of failing (or truncating) mid-bulk-copy.
+    /// </summary>
+    public async Task ValidateColumnTypesAsync(IReadOnlyList<SqlColumn> columns, CancellationToken cancellationToken)
+    {
+        IReadOnlyDictionary<string, string> existing = await GetExistingColumnTypesAsync(cancellationToken).ConfigureAwait(false);
+
+        var drift = new List<string>();
+        foreach (SqlColumn column in columns)
+        {
+            if (existing.TryGetValue(column.Name, out string? existingType) &&
+                !string.Equals(
+                    NormalizeBaseSqlType(existingType),
+                    NormalizeBaseSqlType(column.SqlType),
+                    StringComparison.Ordinal))
+            {
+                drift.Add($"{column.Name}: existing [{existingType}] != resolved {column.SqlType}");
+            }
+        }
+
+        if (drift.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"Schema drift on table '{_tableName}': " + string.Join("; ", drift) +
+                ". Existing columns are never altered automatically; migrate the column type manually " +
+                "or drop and recreate the destination table, then re-run.");
+        }
+    }
+
+    /// <summary>Maps a DDL type fragment or catalog type name to its normalized base name.</summary>
+    internal static string NormalizeBaseSqlType(string sqlType)
+    {
+        ArgumentNullException.ThrowIfNull(sqlType);
+
+        string trimmed = sqlType.Trim().Replace("[", string.Empty, StringComparison.Ordinal)
+            .Replace("]", string.Empty, StringComparison.Ordinal);
+        int paren = trimmed.IndexOf('(');
+        if (paren >= 0)
+        {
+            trimmed = trimmed[..paren];
+        }
+
+        trimmed = trimmed.Trim().ToLowerInvariant();
+        return trimmed == "numeric" ? "decimal" : trimmed;
+    }
+
+    private async Task<IReadOnlyDictionary<string, string>> GetExistingColumnTypesAsync(CancellationToken cancellationToken)
+    {
+        var types = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        await using SqlCommand command = CreateCommand();
+        command.CommandText = @"
+SELECT c.name, t.name
+FROM sys.columns c
+JOIN sys.types t ON t.user_type_id = c.user_type_id
+WHERE c.object_id = OBJECT_ID(@TableName)";
+        command.Parameters.Add("@TableName", SqlDbType.NVarChar, 255).Value = SafeTable;
+        await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            types[reader.GetString(0)] = reader.GetString(1);
+        }
+
+        return types;
     }
 
     private async Task<int> CountActiveRowsAsync(CancellationToken cancellationToken)
@@ -699,10 +880,12 @@ IF @@ROWCOUNT = 0
         command.CommandText = @"
 INSERT INTO [SyncRuns]
     ([RunId], [TableName], [ListName], [Mode], [Status], [ItemsRead], [ItemsUpdated],
-     [ItemsInserted], [SoftDeleted], [StartedUtc], [CompletedUtc], [DurationMs], [Error])
+     [ItemsInserted], [SoftDeleted], [StartedUtc], [CompletedUtc], [DurationMs], [Error],
+     [SkippedFields], [IgnoredFields])
 VALUES
     (@runId, @tableName, @listName, @mode, @status, @itemsRead, @itemsUpdated,
-     @itemsInserted, @softDeleted, @startedUtc, @completedUtc, @durationMs, @error)";
+     @itemsInserted, @softDeleted, @startedUtc, @completedUtc, @durationMs, @error,
+     @skippedFields, @ignoredFields)";
 
         command.Parameters.Add("@runId", SqlDbType.UniqueIdentifier).Value = record.RunId;
         command.Parameters.Add("@tableName", SqlDbType.NVarChar, 255).Value = record.TableName;
@@ -722,6 +905,8 @@ VALUES
             string.IsNullOrWhiteSpace(record.Error)
                 ? DBNull.Value
                 : record.Error.Length > 4000 ? record.Error[..4000] : record.Error;
+        command.Parameters.Add("@skippedFields", SqlDbType.Int).Value = record.SkippedFields;
+        command.Parameters.Add("@ignoredFields", SqlDbType.Int).Value = record.IgnoredFields;
 
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
@@ -767,11 +952,18 @@ WHERE [{SyncColumns.IsDeleted}] = 1
         }
 
         // The same retention window bounds the append-only history table.
-        await using (SqlCommand purge = CreateCommand())
+        // Batched for the same reason as the soft-delete purge above: one
+        // unbounded DELETE would take escalating locks on a large history.
+        while (true)
         {
-            purge.CommandText = "DELETE FROM [SyncRuns] WHERE [StartedUtc] < @cutoff";
+            await using SqlCommand purge = CreateCommand();
+            purge.CommandText = "DELETE TOP (500) FROM [SyncRuns] WHERE [StartedUtc] < @cutoff";
             purge.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = cutoff;
-            await purge.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            int purged = await purge.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            if (purged < 500)
+            {
+                break;
+            }
         }
 
         return totalDeleted;
@@ -900,7 +1092,11 @@ SELECT @result;";
     private SqlCommand CreateCommand(SqlTransaction? transaction = null)
     {
         SqlCommand command = _connection.CreateCommand();
-        command.CommandTimeout = _commandTimeoutSeconds;
+        // Transactional apply commands (staging/index/upsert over potentially
+        // huge batches) may need a longer budget than metadata lookups.
+        command.CommandTimeout = transaction != null
+            ? _applyCommandTimeoutSeconds
+            : _commandTimeoutSeconds;
         command.Transaction = transaction;
         return command;
     }

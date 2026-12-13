@@ -44,6 +44,22 @@ public record SqlOptions
     /// </summary>
     public bool AllowEmptyFullSync { get; init; }
 
+    /// <summary>
+    /// Authenticate to SQL Server with Microsoft Entra ID via
+    /// DefaultAzureCredential (managed identity / workload identity / Azure CLI)
+    /// instead of a password in the connection string. When true, any
+    /// User ID/Password keys in the connection string are rejected at startup.
+    /// </summary>
+    public bool UseAzureIdentity { get; init; }
+
+    /// <summary>
+    /// Optional longer timeout for the transactional apply commands (staging
+    /// index, upsert, soft-delete) over very large batches. Falls back to
+    /// CommandTimeoutSeconds when unset.
+    /// </summary>
+    [Range(10, 3600, ErrorMessage = "Apply command timeout must be between 10 and 3600 seconds")]
+    public int? ApplyCommandTimeoutSeconds { get; init; }
+
     public override string ToString() =>
         $"SqlOptions {{ ConnectionString = ***, CommandTimeoutSeconds = {CommandTimeoutSeconds}, BatchSize = {BatchSize} }}";
 }

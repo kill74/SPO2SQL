@@ -35,7 +35,9 @@ public class Context : IDisposable
         try
         {
             string baseUrl = ConfigurationReader.GetSharePointBaseUrl()
-                ?? "https://bringglobal.sharepoint.com";
+                ?? throw new InvalidOperationException(
+                    "SharePoint base URL is not configured. Set SharePoint:SiteUrl " +
+                    "(or Configuration/SharePoint/BaseUrl in the XML config) before building a context.");
 
             string url = $"{baseUrl.TrimEnd('/')}/{Site?.TrimStart('/') ?? throw new InvalidOperationException("Site is not set. Set the Site property before building context.")}";
             Logger.LogDebug($"Building SharePoint context for: {url}");
@@ -106,32 +108,5 @@ public class Context : IDisposable
         GC.SuppressFinalize(this);
     }
 
-    public async Task<ListCollection> GetAllListsAsync(CancellationToken cancellationToken = default)
-    {
-        try
-        {
-            string baseUrl = ConfigurationReader.GetSharePointBaseUrl()
-                ?? "https://bringglobal.sharepoint.com";
-            string expectedUrl = $"{baseUrl.TrimEnd('/')}/{Site?.TrimStart('/') ?? string.Empty}";
 
-            if (web == null || Ctx?.Url != expectedUrl)
-            {
-                Logger.LogDebug("Rebuilding context for GetAllLists");
-                await BuildContextAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            var currentWeb = web ?? throw new InvalidOperationException("SharePoint context is not initialized.");
-            var lists = currentWeb.Lists;
-            Ctx!.Load(lists);
-            await ExecuteQueryAsync(cancellationToken).ConfigureAwait(false);
-
-            Logger.LogDebug($"Retrieved {lists.Count} lists from site");
-            return lists;
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError($"Failed to retrieve lists from site '{Site}'", ex);
-            throw;
-        }
-    }
 }

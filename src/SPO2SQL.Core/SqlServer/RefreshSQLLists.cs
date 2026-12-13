@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Microsoft.Data.SqlClient;
 using SPO2SQL.Configuration;
 using SPO2SQL.Logging;
 using SPO2SQL.SharePoint;
@@ -25,6 +26,7 @@ internal sealed class RefreshSQLLists
     public static async Task SPOtoSQLUpdateAsync(
         SyncSettings settings,
         bool daily,
+        string? listFilter = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(settings);
@@ -38,10 +40,20 @@ internal sealed class RefreshSQLLists
 
             var listConfigs = ConfigurationReader.GetListConfigurations();
             var activeLists = listConfigs?
-                .Where(kvp => !kvp.Value.Ignore)
+                .Where(kvp => !kvp.Value.Ignore &&
+                    (string.IsNullOrWhiteSpace(listFilter) ||
+                     string.Equals(kvp.Key, listFilter, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(kvp.Value.SharepointList.Trim('/'), listFilter.Trim('/'), StringComparison.OrdinalIgnoreCase)))
                 .ToArray() ?? [];
 
+            if (!string.IsNullOrWhiteSpace(listFilter) && activeLists.Length == 0)
+            {
+                throw new InvalidOperationException(
+                    $"List filter '{listFilter}' does not match any active list in the XML configuration.");
+            }
+
             int failedLists = 0;
+            int lockHeldLists = 0;
 
             await Parallel.ForEachAsync(
                 activeLists,
@@ -66,6 +78,14 @@ internal sealed class RefreshSQLLists
                         Logger.Log(2, $"SPOtoSQLUpdate: Cancelled while processing list '{listName}'.");
                         throw;
                     }
+                    catch (SyncLockHeldException ex)
+                    {
+                        // Another run is already syncing this list: not a
+                        // failure of this invocation, but it did no work.
+                        Interlocked.Increment(ref lockHeldLists);
+                        Logger.LogWarning(
+                            $"SPOtoSQLUpdate: List '{listName}' is already being synchronized by another run; skipping. ({ex.Message})");
+                    }
                     catch (Exception ex)
                     {
                         Interlocked.Increment(ref failedLists);
@@ -82,6 +102,13 @@ internal sealed class RefreshSQLLists
                     $"Synchronization failed for {failedLists} of {activeLists.Length} configured list(s).",
                     failedLists,
                     activeLists.Length);
+            }
+
+            if (lockHeldLists > 0)
+            {
+                throw new SyncLockHeldException(
+                    $"{lockHeldLists} of {activeLists.Length} configured list(s) are already being " +
+                    "synchronized by another run; this invocation did no work for them.");
             }
         }
         catch (OperationCanceledException)
@@ -111,6 +138,7 @@ internal sealed class RefreshSQLLists
         activity?.SetTag(SyncTracing.ModeTag, daily ? "incremental" : "full");
 
         var statistics = new OperationStatistics { StartTime = DateTime.UtcNow };
+        bool applyStarted = false;
 
         try
         {
@@ -136,6 +164,8 @@ internal sealed class RefreshSQLLists
                 BatchSize = settings.SqlBulkCopyBatchSize,
                 SoftDeleteRetentionDays = settings.SoftDeleteRetentionDays,
                 ConnectionString = settings.SqlConnectionString,
+                UseAzureIdentityForSql = settings.UseAzureIdentityForSql,
+                ApplyCommandTimeoutSeconds = settings.ApplyCommandTimeoutSeconds,
                 AllowEmptyFullSync = settings.AllowEmptyFullSync,
                 MaxRetries = settings.MaxRetries,
                 InitialRetryDelayMs = settings.InitialRetryDelayMs,
@@ -151,6 +181,8 @@ internal sealed class RefreshSQLLists
                 () => sqlInteraction.BuildAsync(),
                 cancellationToken,
                 $"Build SQL interaction for '{listName}'").ConfigureAwait(false);
+
+            applyStarted = true;
 
             if (daily)
             {
@@ -176,6 +208,7 @@ internal sealed class RefreshSQLLists
 
             Logger.Log(2, $"RefreshListsSQL: Update for list '{listName}' completed.");
         }
+
         catch (OperationCanceledException)
         {
             throw;
@@ -184,7 +217,67 @@ internal sealed class RefreshSQLLists
         {
             activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
             Logger.LogError($"RefreshListsSQL: FATAL ERROR updating list '{listName}'.", ex);
+
+            if (statistics.EndTime == default)
+            {
+                statistics.EndTime = DateTime.UtcNow;
+            }
+
+            if (settings.EnableMetrics)
+            {
+                SyncMetrics.RecordFailure(statistics, listName, daily);
+            }
+
+            // Apply failures already write their own SyncRuns row inside
+            // SQLInteraction; build/setup failures (before the apply) would
+            // otherwise leave no history at all. Record those here.
+            if (!applyStarted)
+            {
+                statistics.EndTime = DateTime.UtcNow;
+                await TryRecordBuildFailureAsync(settings, listName, daily, statistics, ex, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
             throw;
+        }
+    }
+
+    private static async Task TryRecordBuildFailureAsync(
+        SyncSettings settings,
+        string listName,
+        bool daily,
+        OperationStatistics statistics,
+        Exception error,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var connection = await SqlConnectionFactory.CreateOpenConnectionAsync(
+                settings.SqlConnectionString, settings.UseAzureIdentityForSql, cancellationToken).ConfigureAwait(false);
+
+            var store = new SqlSyncStore(
+                connection,
+                SQLInteraction.ToPascalCase(listName, false),
+                settings.CommandTimeoutSeconds,
+                settings.ApplyCommandTimeoutSeconds);
+            await store.EnsureMetadataTableAsync(cancellationToken).ConfigureAwait(false);
+            await store.RecordSyncRunAsync(
+                new SyncRunRecord(
+                    Guid.NewGuid(),
+                    store.TableName,
+                    listName,
+                    daily ? "Incremental" : "Full",
+                    "Failed",
+                    0, 0, 0, 0,
+                    statistics.StartTime,
+                    statistics.EndTime,
+                    (long)statistics.Duration.TotalMilliseconds,
+                    error.Message),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception recordException)
+        {
+            Logger.LogError("[RefreshListsSQL] Failed to record build-failure history row", recordException);
         }
     }
 }

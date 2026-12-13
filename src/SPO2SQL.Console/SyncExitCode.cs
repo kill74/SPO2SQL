@@ -22,6 +22,9 @@ public sealed class SyncExitCode
     /// <summary>Sync ran, but one or more lists failed. Successful lists are committed.</summary>
     public const int PartialFailure = 4;
 
+    /// <summary>Another run is already syncing the same list(s); this invocation did no work.</summary>
+    public const int AlreadyRunning = 5;
+
     private int _value;
 
     public int Value => Volatile.Read(ref _value);

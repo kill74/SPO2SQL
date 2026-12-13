@@ -159,11 +159,8 @@ Available log levels:
 
 ### Side-by-Side Operation
 
-Both versions can coexist:
-- **.NET Framework 4.8**: `SPOtoSQL-Snapshots/ConsoleApp1/`
-- **.NET 8**: `src/SPO2SQL.Console/`
-
-The .NET 8 version links to the same source files for now, so changes are shared.
+The legacy .NET Framework 4.8 copy (`SPOtoSQL-Snapshots/`) was removed from
+the repository once the .NET 10 rewrite superseded it; git history retains it.
 
 ## Security Best Practices
 

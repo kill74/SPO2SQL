@@ -30,17 +30,6 @@ public static class CredentialManager
         }
     }
 
-    public static void RegisterProvider(ICredentialProvider provider)
-    {
-        EnsureInitialized();
-        ArgumentNullException.ThrowIfNull(provider);
-
-        lock (_lock)
-        {
-            Providers.Insert(0, provider);
-        }
-    }
-
     public static void RegisterFallbackProvider(ICredentialProvider provider)
     {
         EnsureInitialized();

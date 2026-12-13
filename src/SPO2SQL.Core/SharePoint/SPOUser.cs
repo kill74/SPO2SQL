@@ -88,22 +88,14 @@ public sealed class SPOUser : IDisposable
         return $"{uri.Scheme}://{uri.Host}/.default";
     }
 
-    public Task<string> GetAccessTokenAsync(string siteUrl)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(siteUrl);
-        return GetAccessTokenAsync(siteUrl, GetSharePointScope(siteUrl));
-    }
-
-    /// <summary>
-    /// Token for an explicit scope (e.g. <c>https://graph.microsoft.com/.default</c>
-    /// for the Graph spike reader). Tokens are cached per scope, so different
-    /// site paths on the same host share one SharePoint token.
-    /// </summary>
-    public async Task<string> GetAccessTokenAsync(string siteUrl, string scope)
+    public async Task<string> GetAccessTokenAsync(string siteUrl)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(siteUrl);
-        ArgumentException.ThrowIfNullOrWhiteSpace(scope);
+
+        // Tokens are cached per scope, so different site paths on the same
+        // host share one SharePoint token.
+        string scope = GetSharePointScope(siteUrl);
 
         // Lock-free fast path: cache hits are the norm after the first request
         // per scope, and CSOM invokes this synchronously on every web request.
