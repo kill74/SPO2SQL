@@ -307,7 +307,8 @@ public sealed class Application : BackgroundService
             // Inspection only: the builder is never used to open a connection.
             // Encryption is enforced by the checks below (and connections are
             // created exclusively in SqlConnectionFactory).
-            builder = new SqlConnectionStringBuilder(connectionString); // codeql[cs/insecure-sql-connection]
+            // codeql[cs/insecure-sql-connection]
+            builder = new SqlConnectionStringBuilder(connectionString);
         }
         catch (ArgumentException ex)
         {
