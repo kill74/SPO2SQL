@@ -1,5 +1,4 @@
 using FluentAssertions;
-using Microsoft.Data.SqlClient;
 using SPO2SQL.Configuration;
 using SPO2SQL.XmlConfig;
 using Xunit;
@@ -120,98 +119,62 @@ public class CheckMappedFieldsTests
 
 public class ConnectionStringPolicyTests
 {
-    private const string ValidSecure =
-        "Server=sql01;Database=SPO2SQL;Encrypt=true;TrustServerCertificate=false;Integrated Security=true;";
-
-    // Mirrors the instance parse in Application.ValidateSqlEncryption, then
-    // exercises the pure evaluator.
-    private static string? PolicyFor(string connectionString, bool enforceEncryption, bool useAzureIdentity)
-    {
-        SqlConnectionStringBuilder builder;
-        try
-        {
-            builder = new SqlConnectionStringBuilder(connectionString);
-        }
-        catch (ArgumentException ex)
-        {
-            return $"SQL connection string is invalid: {ex.Message}";
-        }
-
-        return Application.EvaluateConnectionStringPolicy(
-            builder.Encrypt,
-            builder.TrustServerCertificate,
-            builder.IntegratedSecurity,
-            builder.UserID,
-            builder.Password,
-            enforceEncryption,
-            useAzureIdentity);
-    }
+    // Evaluator inputs are the values Application.ValidateSqlEncryption reads
+    // from its SqlConnectionStringBuilder (Encrypt, TrustServerCertificate,
+    // IntegratedSecurity, UserID, Password).
+    private static string? Policy(
+        bool encrypt = true,
+        bool trustServerCertificate = false,
+        bool integratedSecurity = false,
+        string? userId = null,
+        string? password = null,
+        bool enforceEncryption = true,
+        bool useAzureIdentity = false) =>
+        Application.EvaluateConnectionStringPolicy(
+            encrypt, trustServerCertificate, integratedSecurity,
+            userId, password, enforceEncryption, useAzureIdentity);
 
     [Fact]
-    public void ValidSecureString_Passes()
+    public void ValidSecureValues_Pass()
     {
-        PolicyFor(ValidSecure, enforceEncryption: true, useAzureIdentity: false)
-            .Should().BeNull();
+        Policy().Should().BeNull();
     }
 
     [Fact]
     public void EncryptDisabled_WhenEnforced_IsError()
     {
-        PolicyFor(
-                "Server=sql01;Database=SPO2SQL;Encrypt=false;TrustServerCertificate=false;",
-                enforceEncryption: true, useAzureIdentity: false)
-            .Should().Contain("Encrypt=true");
+        Policy(encrypt: false).Should().Contain("Encrypt=true");
     }
 
     [Fact]
     public void TrustServerCertificate_WhenEnforced_IsError()
     {
-        PolicyFor(
-                "Server=sql01;Database=SPO2SQL;Encrypt=true;TrustServerCertificate=true;",
-                enforceEncryption: true, useAzureIdentity: false)
-            .Should().Contain("Encrypt=true");
+        Policy(trustServerCertificate: true).Should().Contain("Encrypt=true");
     }
 
     [Fact]
     public void EncryptDisabled_WhenNotEnforced_Passes()
     {
-        PolicyFor(
-                "Server=sql01;Database=SPO2SQL;Encrypt=false;",
-                enforceEncryption: false, useAzureIdentity: false)
-            .Should().BeNull();
+        Policy(encrypt: false, enforceEncryption: false).Should().BeNull();
     }
 
     [Fact]
     public void AzureIdentity_WithPassword_IsError()
     {
-        PolicyFor(
-                ValidSecure + "User Id=spo2sql;Password=secret;",
-                enforceEncryption: true, useAzureIdentity: true)
+        Policy(userId: "spo2sql", password: "secret", useAzureIdentity: true)
             .Should().Contain("passwordless");
-    }
-
-    [Fact]
-    public void AzureIdentity_WithoutCredentials_Passes()
-    {
-        PolicyFor(
-                "Server=sql01;Database=SPO2SQL;Encrypt=true;TrustServerCertificate=false;",
-                enforceEncryption: true, useAzureIdentity: true)
-            .Should().BeNull();
     }
 
     [Fact]
     public void AzureIdentity_WithIntegratedSecurity_IsError()
     {
-        PolicyFor(ValidSecure, enforceEncryption: true, useAzureIdentity: true)
+        Policy(integratedSecurity: true, useAzureIdentity: true)
             .Should().Contain("Integrated Security");
     }
 
     [Fact]
-    public void InvalidKeyword_IsError()
+    public void AzureIdentity_WithoutCredentials_Passes()
     {
-        PolicyFor(
-                "Server=sql01;BogusKeyword=1;",
-                enforceEncryption: true, useAzureIdentity: false)
-            .Should().Contain("invalid");
+        Policy(useAzureIdentity: true).Should().BeNull();
     }
 }
