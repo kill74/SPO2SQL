@@ -110,7 +110,7 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
     public int IgnoredFields { get; private set; }
 
     /// <summary>Computed fields present on the list (never synced; SharePoint does not allow reading them back this way).</summary>
-    public int ComputedFieldsSkipped { get; private set; }
+    private int ComputedFieldsSkipped { get; set; }
 
     public Dictionary<string, ColumnMapping>? ColumnMappings { get; private set; }
 
@@ -141,6 +141,15 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
 
     public void Dispose()
     {
+        // Synchronous dispose cannot release the session applock; if it is
+        // still held, destroy the pooled session instead of returning the
+        // locked session to the pool. (Production code uses DisposeAsync,
+        // which releases cleanly.)
+        if (_store is { SyncLockHeld: true })
+        {
+            _store.ClearConnectionPool();
+        }
+
         Connection?.Dispose();
         Connection = null;
         _store = null;
@@ -159,7 +168,8 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Logger.LogError("[Dispose] Failed to release sync lock", ex);
+                Logger.LogError("[Dispose] Failed to release sync lock; clearing pool so the locked session is destroyed", ex);
+                _store.ClearConnectionPool();
             }
         }
 
@@ -180,7 +190,8 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Logger.LogError("[Build] Failed to release sync lock before rebuild", ex);
+                Logger.LogError("[Build] Failed to release sync lock before rebuild; clearing pool so the locked session is destroyed", ex);
+                _store.ClearConnectionPool();
             }
         }
 
@@ -234,7 +245,7 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
             List.IncrementalToUtc = CurrentTime;
         }
 
-        _readIsComplete = string.IsNullOrEmpty(List.CAMLQuery) && !List.IncrementalFromUtc.HasValue;
+        _readIsComplete = !List.IncrementalFromUtc.HasValue;
 
         Logger.Log(1, "[Build] Initializing SharePoint list structure...");
         using (Activity? readActivity = SyncTracing.Source.StartActivity("spo2sql.sharepoint.read", ActivityKind.Client))
@@ -246,7 +257,7 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
         }
 
         FNDictionary = new Dictionary<string, Field>(StringComparer.OrdinalIgnoreCase);
-        BuildDictionary();
+        BuildDictionary(selectedColumns);
 
         if (!tableExists)
         {
@@ -258,8 +269,9 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
             Logger.Log(1, "[Build] Updating existing table: " + TableName);
             // Drift check runs before any ALTER so a type mismatch aborts the
             // list cleanly instead of failing mid-bulk-copy (or truncating).
-            await store.ValidateColumnTypesAsync(_columns, CancellationToken).ConfigureAwait(false);
-            await store.AddMissingColumnsAsync(_columns, CancellationToken).ConfigureAwait(false);
+            IReadOnlyDictionary<string, string> existingTypes =
+                await store.ValidateColumnTypesAsync(_columns, CancellationToken).ConfigureAwait(false);
+            await store.AddMissingColumnsAsync(_columns, CancellationToken, existingTypes).ConfigureAwait(false);
         }
     }
 
@@ -347,9 +359,13 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
                     await store.DeleteExpiredSoftDeletedAsync(
                         SoftDeleteRetentionDays, DateTime.UtcNow, CancellationToken).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException retentionCancelled)
                 {
-                    throw;
+                    // The apply transaction already committed, so cancelling
+                    // during housekeeping must not flip this list to Failed.
+                    Logger.LogWarning(
+                        "[Apply] Soft-delete retention cleanup was cancelled (sync data already committed): " +
+                        retentionCancelled.Message);
                 }
                 catch (Exception retentionEx)
                 {
@@ -417,7 +433,7 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
         }
     }
 
-    private void BuildDictionary()
+    private void BuildDictionary(Dictionary<string, ColumnMapping>? selectedColumns = null)
     {
         Logger.Log(1, "[BuildDictionary] Building field name dictionary...");
         int processedFields = 0;
@@ -430,7 +446,7 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
         IgnoredFields = 0;
         ComputedFieldsSkipped = 0;
 
-        ColumnMappings = ConfigurationReader.GetSelectedColumns(List.Name);
+        ColumnMappings = selectedColumns ?? ConfigurationReader.GetSelectedColumns(List.Name);
         HashSet<string>? ignoredColumns = ConfigurationReader.GetIgnoredColumns();
 
         foreach (Field field in List.Fields)
@@ -533,14 +549,45 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
 
     private string? ResolveSqlType(Field field)
     {
+        string? datatype = null;
         if (ColumnMappings != null &&
             ColumnMappings.TryGetValue(field.InternalName, out var mapping) &&
             !string.IsNullOrEmpty(mapping.DataType))
         {
-            return SanitizeSqlType(mapping.DataType) ?? SQLFieldType(field);
+            datatype = mapping.DataType;
         }
 
-        return SQLFieldType(field);
+        return ResolveSqlType(field.TypeAsString, field.FromBaseType, datatype)
+            ?? LogUnknownFieldType(field);
+    }
+
+    /// <summary>
+    /// Pure type resolution (testable without CSOM objects): a valid
+    /// configured datatype wins; an invalid/parameterless one falls back to
+    /// the inferred type for the SharePoint field type; unknown field types
+    /// resolve to null (the caller fails the list with full context).
+    /// </summary>
+    internal static string? ResolveSqlType(string? typeAsString, bool fromBaseType, string? datatype)
+    {
+        if (!string.IsNullOrEmpty(datatype) &&
+            SanitizeSqlType(datatype) is string sanitized)
+        {
+            return sanitized;
+        }
+
+        return typeAsString switch
+        {
+            "Attachments" or "Boolean" => "[bit]",
+            "Calculated" => "[sql_variant]",
+            "Choice" or "MultiChoice" or "File" or "LookupMulti" or "Note" or "Text" or "URL" or
+            "UserMulti" or "ContentTypeId" => "[nvarchar](MAX)",
+            "Counter" or "Integer" or "ModStat" or "User" => "[int]",
+            "Currency" or "Number" => "[float]",
+            "DateTime" => "[datetime]",
+            "Guid" => "[uniqueidentifier]",
+            "Lookup" => fromBaseType ? "[nvarchar](MAX)" : "[int]",
+            _ => null
+        };
     }
 
     internal static object ConvertFieldValue(object obj) => obj switch
@@ -551,71 +598,37 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
         ContentTypeId ctId => ctId.StringValue,
         DateTime dt => dt,
         string[] choices => choices.Length > 0 ? string.Join("; ", choices) : DBNull.Value,
-        FieldUserValue[] users => users.Length > 0 ? JoinLookupIds(users) : DBNull.Value,
-        FieldLookupValue[] lookups => lookups.Length > 0 ? JoinLookupIds(lookups) : DBNull.Value,
+        FieldUserValue[] users => users.Length > 0 ? JoinLookupIds(users.Select(user => user.LookupId)) : DBNull.Value,
+        FieldLookupValue[] lookups => lookups.Length > 0 ? JoinLookupIds(lookups.Select(lookup => lookup.LookupId)) : DBNull.Value,
         null => DBNull.Value,
         _ => obj
     };
 
-    private static string JoinLookupIds(FieldUserValue[] users)
+    private static string JoinLookupIds(IEnumerable<int> ids)
     {
-        if (users.Length == 0)
+        using IEnumerator<int> enumerator = ids.GetEnumerator();
+        if (!enumerator.MoveNext())
         {
             return string.Empty;
         }
 
-        if (users.Length == 1)
+        int first = enumerator.Current;
+        if (!enumerator.MoveNext())
         {
-            return users[0].LookupId.ToString(CultureInfo.InvariantCulture);
+            return first.ToString(CultureInfo.InvariantCulture);
         }
 
         var sb = new StringBuilder();
-        sb.Append(users[0].LookupId.ToString(CultureInfo.InvariantCulture));
-        for (int i = 1; i < users.Length; i++)
+        sb.Append(first.ToString(CultureInfo.InvariantCulture));
+        do
         {
             sb.Append(';');
-            sb.Append(users[i].LookupId.ToString(CultureInfo.InvariantCulture));
+            sb.Append(enumerator.Current.ToString(CultureInfo.InvariantCulture));
         }
+        while (enumerator.MoveNext());
 
         return sb.ToString();
     }
-
-    private static string JoinLookupIds(FieldLookupValue[] lookups)
-    {
-        if (lookups.Length == 0)
-        {
-            return string.Empty;
-        }
-
-        if (lookups.Length == 1)
-        {
-            return lookups[0].LookupId.ToString(CultureInfo.InvariantCulture);
-        }
-
-        var sb = new StringBuilder();
-        sb.Append(lookups[0].LookupId.ToString(CultureInfo.InvariantCulture));
-        for (int i = 1; i < lookups.Length; i++)
-        {
-            sb.Append(';');
-            sb.Append(lookups[i].LookupId.ToString(CultureInfo.InvariantCulture));
-        }
-
-        return sb.ToString();
-    }
-
-    private static string? SQLFieldType(Field field) => field.TypeAsString switch
-    {
-        "Attachments" or "Boolean" => "[bit]",
-        "Calculated" => "[sql_variant]",
-        "Choice" or "MultiChoice" or "File" or "LookupMulti" or "Note" or "Text" or "URL" or
-        "UserMulti" or "ContentTypeId" => "[nvarchar](MAX)",
-        "Counter" or "Integer" or "ModStat" or "User" => "[int]",
-        "Currency" or "Number" => "[float]",
-        "DateTime" => "[datetime]",
-        "Guid" => "[uniqueidentifier]",
-        "Lookup" => field.FromBaseType ? "[nvarchar](MAX)" : "[int]",
-        _ => LogUnknownFieldType(field)
-    };
 
     private static string? LogUnknownFieldType(Field field)
     {

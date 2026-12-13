@@ -55,7 +55,7 @@
     <section class="hero" id="top">
       <div class="wrap hero-inner">
         <div class="hero-copy">
-          <p class="eyebrow"><span class="dot"></span> v2.1 &middot; .NET 10 &middot; MIT licensed</p>
+          <p class="eyebrow"><span class="dot"></span> v2.2 &middot; .NET 10 &middot; MIT licensed</p>
           <h1>SharePoint Online,<br><span class="gradient-text">replicated to SQL Server.</span></h1>
           <p class="lede">
             An unattended console service that syncs SharePoint list data into SQL Server tables &mdash;
@@ -236,7 +236,7 @@ dotnet format SPO2SQL.sln --verify-no-changes --no-restore</code></pre></div>
 export SPO2SQL_SharePoint__ClientId="..."
 export SPO2SQL_SharePoint__CertificatePath="/secure/spo2sql.pfx"
 export SPO2SQL_Sql__ConnectionString="Server=...;Encrypt=true;TrustServerCertificate=false;"</code></pre></div>
-              <p>App-only authentication is recommended. A complete legacy username/password pair also works but emits a startup warning.</p>
+              <p>App-only authentication is recommended. Legacy username/password is blocked unless explicitly opted in (<code>Application:AllowLegacyAuthentication</code>).</p>
             </div>
           </li>
           <li>
@@ -244,7 +244,7 @@ export SPO2SQL_Sql__ConnectionString="Server=...;Encrypt=true;TrustServerCertifi
             <div>
               <h3>Run the sync</h3>
               <div class="code-block"><button class="copy-button" type="button" aria-label="Copy command">Copy</button><pre><code>dotnet run --project src/SPO2SQL.Console/SPO2SQL.Console.csproj</code></pre></div>
-              <p><code>Application:DailyMode</code> selects incremental (<code>true</code>) or full current-time (<code>false</code>) mode. Exit codes: <code>0</code> success, <code>2</code> configuration invalid, <code>3</code> health-check failure, <code>4</code> partial failure. Pre-flight with <code>--validate-only</code> (no writes).</p>
+              <p><code>Application:DailyMode</code> selects incremental (<code>true</code>) or full current-time (<code>false</code>) mode. Exit codes: <code>0</code> success, <code>1</code> generic failure, <code>2</code> configuration invalid, <code>3</code> health-check failure, <code>4</code> partial failure, <code>5</code> already running. Pre-flight with <code>--validate-only</code> (no writes).</p>
             </div>
           </li>
         </ol>

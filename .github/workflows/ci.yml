@@ -37,7 +37,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/Directory.Build.props') }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/Directory.Build.props', '**/Directory.Packages.props', 'global.json') }}
           restore-keys: |
             ${{ runner.os }}-nuget-
 
@@ -62,34 +62,49 @@ jobs:
 
       # Per-assembly coverage ratchet. Cobertura files overlap (every test
       # project emits Core coverage), so lines are merged per package by
-      # (source path) + file + line number, counting class-level lines only.
-      # Thresholds are ratchets just below the observed merged rates
+      # (package-relative file) + line number, counting class-level lines
+      # only. Thresholds are ratchets just below the observed merged rates
       # (Core ~27%, Console ~19% at introduction); raise, never lower.
+      # The gate fails closed: a missing package or empty report is an error.
       - name: Enforce per-assembly line coverage
         shell: pwsh
         run: |
           $thresholds = @{ 'SPO2SQL.Core' = 25; 'SPO2SQL.Console' = 15 }
+          $files = @(Get-ChildItem -Recurse -Filter '*.cobertura.xml' TestResults)
+          if ($files.Count -eq 0) { throw "No coverage reports found; refusing to pass an empty gate." }
           $merged = @{}
-          foreach ($file in (Get-ChildItem -Recurse -Filter '*.cobertura.xml' TestResults)) {
+          foreach ($file in $files) {
             [xml]$xml = Get-Content $file.FullName
-            $src = ([string]$xml.coverage.sources.source).TrimEnd('/')
             foreach ($pkg in @($xml.coverage.packages.package)) {
-              $m = if ($merged.ContainsKey($pkg.name)) { $merged[$pkg.name] } else { @{} }
+              if ($null -eq $pkg) { continue }
+              $pkgName = [string]$pkg.name
+              if ([string]::IsNullOrWhiteSpace($pkgName)) { continue }
+              $m = if ($merged.ContainsKey($pkgName)) { $merged[$pkgName] } else { @{} }
               foreach ($cls in @($pkg.classes.class)) {
+                if ($null -eq $cls -or $null -eq $cls.lines) { continue }
+                $fn = ([string]$cls.filename -replace '\\', '/')
+                $prefix = "$pkgName/"
+                if ($fn.StartsWith($prefix)) { $fn = $fn.Substring($prefix.Length) }
                 foreach ($line in @($cls.lines.line)) {
-                  $key = "$src/$($cls.filename):$($line.number)"; $hits = [int]$line.hits
+                  if ($null -eq $line) { continue }
+                  $key = "${fn}:$($line.number)"; $hits = [int]$line.hits
                   if (-not $m.ContainsKey($key) -or $hits -gt $m[$key]) { $m[$key] = $hits }
                 }
               }
-              $merged[$pkg.name] = $m
+              $merged[$pkgName] = $m
+            }
+          }
+          foreach ($required in $thresholds.Keys) {
+            if (-not $merged.ContainsKey($required) -or $merged[$required].Count -eq 0) {
+              throw "No coverage data for required package '$required'; refusing to pass an empty gate."
             }
           }
           foreach ($name in $merged.Keys) {
             $valid = $merged[$name].Count
             $covered = @($merged[$name].Values | Where-Object { $_ -gt 0 }).Count
-            $rate = if ($valid) { [math]::Round(100.0 * $covered / $valid, 1) } else { 0 }
-            Write-Host "$name : $covered/$valid = $rate% (threshold $($thresholds[$name])%)"
-            if ($thresholds.ContainsKey($name) -and $rate -lt $thresholds[$name]) { throw "$name coverage $rate% is below the ratchet threshold." }
+            $rateRaw = if ($valid) { 100.0 * $covered / $valid } else { 0 }
+            Write-Host "$name : $covered/$valid = $([math]::Round($rateRaw, 1))% (threshold $($thresholds[$name])%)"
+            if ($thresholds.ContainsKey($name) -and $rateRaw -lt $thresholds[$name]) { throw "$name coverage $([math]::Round($rateRaw, 1))% is below the ratchet threshold." }
           }
 
       - name: Audit NuGet packages
@@ -102,6 +117,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup .NET 10.0
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
@@ -112,7 +129,7 @@ jobs:
         run: dotnet restore
 
       - name: Build
-        run: dotnet build --no-restore
+        run: dotnet build --no-restore -warnaserror
 
       - name: Start SQL Server
         run: |
@@ -120,7 +137,7 @@ jobs:
             -e ACCEPT_EULA=Y \
             -e MSSQL_SA_PASSWORD='Spo2Sql!Test2026' \
             -p 1433:1433 \
-            mcr.microsoft.com/mssql/server:2022-latest
+            mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
 
       - name: Wait for SQL Server
         run: |

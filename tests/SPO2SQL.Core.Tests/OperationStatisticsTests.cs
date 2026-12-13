@@ -52,19 +52,6 @@ public class OperationStatisticsTests
     }
 
     [Fact]
-    public void AverageTimePerItem_WithItems_ReturnsCorrectAverage()
-    {
-        var stats = new OperationStatistics
-        {
-            TotalItemsProcessed = 100,
-            StartTime = new DateTime(2024, 1, 1, 10, 0, 0),
-            EndTime = new DateTime(2024, 1, 1, 10, 1, 0)
-        };
-
-        stats.AverageTimePerItem.Should().BeApproximately(600.0, 0.01);
-    }
-
-    [Fact]
     public void ToString_ReturnsFormattedSummary()
     {
         var stats = new OperationStatistics

@@ -30,7 +30,7 @@ body:
     id: logs
     attributes:
       label: Logs and exit code
-      description: Relevant log lines (secrets redacted) and the process exit code (0–4, see docs/OPERATIONS.md).
+      description: Relevant log lines (secrets redacted) and the process exit code (0–5, see docs/OPERATIONS.md).
   - type: input
     id: environment
     attributes:

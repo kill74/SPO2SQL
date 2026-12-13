@@ -38,21 +38,6 @@ internal sealed class Program
 
             await host.RunAsync();
 
-            // Flush telemetry explicitly: this is a short-lived run-to-completion
-            // process, so the periodic exporter's next tick may never happen
-            // before exit. (Provider disposal on host shutdown also flushes;
-            // this makes the final batch deterministic. Host.RunAsync has
-            // already disposed the host, so tolerate ObjectDisposedException.)
-            try
-            {
-                host.Services.GetService<TracerProvider>()?.ForceFlush(5000);
-                host.Services.GetService<MeterProvider>()?.ForceFlush(5000);
-            }
-            catch (ObjectDisposedException)
-            {
-                // Providers already flushed during host disposal.
-            }
-
             return exitCode.Value;
         }
         catch (InvalidOperationException ex) when (
@@ -91,7 +76,7 @@ internal sealed class Program
     // the configuration binder can then read like any other setting.
     // --list=<name> (or --list <name>) likewise maps to
     // Application:ListFilter for single-list canary runs.
-    private static string[] NormalizeArgs(string[] args)
+    internal static string[] NormalizeArgs(string[] args)
     {
         var normalized = new List<string>(args.Length);
         for (int i = 0; i < args.Length; i++)

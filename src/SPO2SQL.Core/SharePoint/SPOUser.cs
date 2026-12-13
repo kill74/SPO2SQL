@@ -1,6 +1,4 @@
 using System.Collections.Concurrent;
-using System.Net;
-using System.Security;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Identity.Client;
 using Microsoft.SharePoint.Client;
@@ -13,20 +11,28 @@ public sealed class SPOUser : IDisposable
     private const string WellKnownClientId = "9bc3ab49-b65d-410a-85ad-de819febfddc";
 
     private readonly string _plainPassword;
-    private readonly SecureString? _securePassword;
     private readonly IPublicClientApplication? _publicApp;
     private readonly IConfidentialClientApplication? _confidentialApp;
     private readonly X509Certificate2? _certificate;
-    private readonly SemaphoreSlim _tokenLock = new(1, 1);
 
-    // One cached token per OAuth scope. The previous single-slot cache thrashed
-    // (a token POST per request) when parallel lists spanned multiple sites.
+    // One cached token per OAuth scope, acquired under a per-scope lock so
+    // parallel lists on different sites never block each other's first token
+    // acquisition. The previous single-slot cache thrashed (a token POST per
+    // request) when parallel lists spanned multiple sites.
     private readonly ConcurrentDictionary<string, AuthenticationResult> _tokens = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _tokenLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    // Bounded wait for a per-scope token lock: CSOM invokes token acquisition
+    // synchronously with no cancellation token, so an unbounded wait could
+    // block a thread past host shutdown.
+    private static readonly TimeSpan s_tokenLockTimeout = TimeSpan.FromSeconds(120);
+
+    // In-flight slow-path acquisitions; Dispose defers resource teardown
+    // until the last one finishes (certificate/semaphores stay usable).
+    private int _tokenAcquisitionsInFlight;
     private int _disposed;
 
     public string Username { get; }
-
-    internal ICredentials? Credentials { get; }
 
     /// <summary>
     /// Legacy username/password (ROPC) authentication. Kept for environments that
@@ -39,16 +45,6 @@ public sealed class SPOUser : IDisposable
 
         Username = username;
         _plainPassword = password;
-        Credentials = new NetworkCredential(username, password);
-
-        var securePassword = new SecureString();
-        foreach (char c in password)
-        {
-            securePassword.AppendChar(c);
-        }
-
-        securePassword.MakeReadOnly();
-        _securePassword = securePassword;
 
         _publicApp = PublicClientApplicationBuilder.Create(WellKnownClientId)
             .WithAuthority("https://login.microsoftonline.com/organizations")
@@ -105,59 +101,70 @@ public sealed class SPOUser : IDisposable
             return cached.AccessToken;
         }
 
-        await _tokenLock.WaitAsync().ConfigureAwait(false);
+        SemaphoreSlim scopeLock = _tokenLocks.GetOrAdd(scope, static _ => new SemaphoreSlim(1, 1));
+        Interlocked.Increment(ref _tokenAcquisitionsInFlight);
         try
         {
-            ObjectDisposedException.ThrowIf(_disposed != 0, this);
-
-            if (_tokens.TryGetValue(scope, out cached) &&
-                cached.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
+            bool acquired = await scopeLock.WaitAsync(s_tokenLockTimeout).ConfigureAwait(false);
+            if (!acquired)
             {
-                return cached.AccessToken;
+                throw new TimeoutException(
+                    $"Timed out acquiring an access token for scope '{scope}' after {s_tokenLockTimeout.TotalSeconds:0}s.");
             }
 
-            AuthenticationResult result;
-            if (_confidentialApp != null)
+            try
             {
-                result = await _confidentialApp
-                    .AcquireTokenForClient([scope])
-                    .ExecuteAsync()
-                    .ConfigureAwait(false);
-            }
-            else
-            {
-                try
+                ObjectDisposedException.ThrowIf(_disposed != 0, this);
+
+                if (_tokens.TryGetValue(scope, out cached) &&
+                    cached.ExpiresOn > DateTimeOffset.UtcNow.AddMinutes(5))
                 {
-#pragma warning disable CS0618 // ROPC is kept only as a fallback for legacy tenants.
-                    result = await _publicApp!
-                        .AcquireTokenByUsernamePassword([scope], Username, _plainPassword)
+                    return cached.AccessToken;
+                }
+
+                AuthenticationResult result;
+                if (_confidentialApp != null)
+                {
+                    result = await _confidentialApp
+                        .AcquireTokenForClient([scope])
                         .ExecuteAsync()
                         .ConfigureAwait(false);
-#pragma warning restore CS0618
                 }
-                catch (MsalUiRequiredException ex)
+                else
                 {
-                    Logger.LogError("Interactive login required. MFA or Conditional Access is blocking ROPC.", ex);
-                    throw new InvalidOperationException(
-                        "SharePoint Online authentication failed: MFA or Conditional Access policy requires interactive login. " +
-                        "Configure app-only authentication (TenantId, ClientId and CertificatePath).", ex);
+                    try
+                    {
+#pragma warning disable CS0618 // ROPC is kept only as a fallback for legacy tenants.
+                        result = await _publicApp!
+                            .AcquireTokenByUsernamePassword([scope], Username, _plainPassword)
+                            .ExecuteAsync()
+                            .ConfigureAwait(false);
+#pragma warning restore CS0618
+                    }
+                    catch (MsalUiRequiredException ex)
+                    {
+                        Logger.LogError("Interactive login required. MFA or Conditional Access is blocking ROPC.", ex);
+                        throw new InvalidOperationException(
+                            "SharePoint Online authentication failed: MFA or Conditional Access policy requires interactive login. " +
+                            "Configure app-only authentication (TenantId, ClientId and CertificatePath).", ex);
+                    }
                 }
-            }
 
-            _tokens[scope] = result;
-            Logger.LogDebug("OAuth token acquired successfully for " + scope);
-            return result.AccessToken;
+                _tokens[scope] = result;
+                Logger.LogDebug("OAuth token acquired successfully for " + scope);
+                return result.AccessToken;
+            }
+            finally
+            {
+                scopeLock.Release();
+            }
         }
         finally
         {
-            try
+            if (Interlocked.Decrement(ref _tokenAcquisitionsInFlight) == 0 &&
+                Volatile.Read(ref _disposed) != 0)
             {
-                _tokenLock.Release();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Dispose raced an in-flight acquisition; the disposed check on
-                // the next call surfaces the real state.
+                DisposeResources();
             }
         }
     }
@@ -183,9 +190,19 @@ public sealed class SPOUser : IDisposable
             return;
         }
 
-        _securePassword?.Dispose();
-        _certificate?.Dispose();
-        _tokenLock.Dispose();
+        if (Volatile.Read(ref _tokenAcquisitionsInFlight) == 0)
+        {
+            DisposeResources();
+        }
         GC.SuppressFinalize(this);
+    }
+
+    private void DisposeResources()
+    {
+        _certificate?.Dispose();
+        foreach (SemaphoreSlim scopeLock in _tokenLocks.Values)
+        {
+            scopeLock.Dispose();
+        }
     }
 }

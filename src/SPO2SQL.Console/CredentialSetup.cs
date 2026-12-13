@@ -16,7 +16,7 @@ internal static class CredentialSetup
         {
             Console.WriteLine("ERROR: DPAPI encryption is not available on this platform.");
             Console.WriteLine("Use environment variables or user secrets instead.");
-            return 1;
+            return SyncExitCode.GenericFailure;
         }
 
         Console.WriteLine("=== Secure Credential Setup ===");
@@ -30,25 +30,25 @@ internal static class CredentialSetup
         if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(password))
         {
             Console.WriteLine("ERROR: Username and password are required.");
-            return 1;
+            return SyncExitCode.GenericFailure;
         }
 
         try
         {
             DpapiCredentialProvider.SaveCredentials(username, password, connectionString ?? string.Empty);
             Console.WriteLine("Credentials saved securely.");
-            return 0;
+            return SyncExitCode.Success;
         }
         catch (PlatformNotSupportedException)
         {
             Console.WriteLine("ERROR: DPAPI encryption is not available on this platform.");
             Console.WriteLine("Use environment variables or user secrets instead.");
-            return 1;
+            return SyncExitCode.GenericFailure;
         }
         catch (Exception ex)
         {
             Console.WriteLine($"ERROR: Failed to save credentials: {ex.Message}");
-            return 1;
+            return SyncExitCode.GenericFailure;
         }
     }
 

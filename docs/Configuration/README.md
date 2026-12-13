@@ -9,9 +9,10 @@ General application settings (name, version, environment, feature flags).
 
 ### SharePointOptions  
 SharePoint Online connectivity settings with full validation:
-- Username (required, email format)
-- Password (required, use secrets management)
-- SiteUrl (required, valid URL)
+- Authentication: app-only (`TenantId` + `ClientId` + `CertificatePath`,
+  recommended) *or* legacy `Username`/`Password` (email format; blocked
+  unless `Application:AllowLegacyAuthentication=true`)
+- SiteUrl (required, valid HTTPS URL)
 - Timeout and retry settings (range validated)
 
 ### SqlOptions
@@ -138,7 +139,7 @@ var service = new MyService(mockOptions);
 
 ## See Also
 
-- [Application.cs](../Application.cs) - Demonstrates IOptions\<T> patterns
-- [Program.cs](../Program.cs) - Configuration registration
-- [appsettings.json](../appsettings.json) - Configuration values
+- [Application.cs](../../src/SPO2SQL.Console/Application.cs) - Demonstrates IOptions\<T> patterns
+- [Program.cs](../../src/SPO2SQL.Console/Program.cs) - Configuration registration
+- [appsettings.json](../../src/SPO2SQL.Console/appsettings.json) - Configuration values
 - [MIGRATION_GUIDE.md](./MIGRATION_GUIDE.md) - XML to IOptions migration guide

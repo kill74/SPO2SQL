@@ -19,3 +19,12 @@ SPO2SQL_Sql__ConnectionString=Server=sql01;Database=SPO2SQL;Encrypt=true;TrustSe
 #SPO2SQL_Sql__SqlBulkCopyBatchSize=500
 #SPO2SQL_Sql__SoftDeleteRetentionDays=0
 #SPO2SQL_Application__JsonConsoleLogging=true
+#SPO2SQL_Application__AllowLegacyAuthentication=false
+#SPO2SQL_Application__AlertWebhookUrl=https://hooks.example.test/spo2sql
+#SPO2SQL_Sql__UseAzureIdentity=false
+#SPO2SQL_Sql__ApplyCommandTimeoutSeconds=300
+#SPO2SQL_Application__ShutdownTimeoutSeconds=300
+#SPO2SQL_Sql__AllowEmptyFullSync=false
+#SPO2SQL_Application__LegacyConfigPath=XmlConfig/UserConfig.xml
+#SPO2SQL_SharePoint__TimeoutSeconds=120
+#SPO2SQL_SharePoint__MaxRetries=3

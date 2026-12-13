@@ -105,4 +105,39 @@ public class AlertNotifierTests
         handler.CallCount.Should().Be(0);
         notifier.IsConfigured.Should().BeFalse();
     }
+
+    [Fact]
+    public async Task NotifyFailure_WhitespaceUrl_IsTreatedAsDisabled()
+    {
+        var handler = new FakeHandler(HttpStatusCode.OK);
+        AlertNotifier notifier = CreateNotifier(handler, url: "   ");
+
+        await notifier.NotifyFailureAsync(4, "SPO2SQL", "boom");
+
+        handler.CallCount.Should().Be(0);
+        notifier.IsConfigured.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task NotifyFailure_PreCancelledToken_DoesNotThrow()
+    {
+        var handler = new FakeHandler(HttpStatusCode.OK);
+        AlertNotifier notifier = CreateNotifier(handler);
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+
+        Func<Task> act = () => notifier.NotifyFailureAsync(4, "SPO2SQL", "boom", cts.Token);
+
+        await act.Should().NotThrowAsync();
+    }
+
+    [Fact]
+    public void BuildPayloadJson_NullArguments_Throw()
+    {
+        Action act1 = () => AlertNotifier.BuildPayloadJson(1, null!, "boom", DateTimeOffset.UtcNow);
+        Action act2 = () => AlertNotifier.BuildPayloadJson(1, "SPO2SQL", null!, DateTimeOffset.UtcNow);
+
+        act1.Should().Throw<ArgumentNullException>();
+        act2.Should().Throw<ArgumentNullException>();
+    }
 }

@@ -4,7 +4,7 @@
 
 SPO2SQL is **I/O-bound**, not CPU-bound. A sync run spends its time in:
 
-1. SharePoint Online REST calls (`ClientContext.ExecuteQueryAsync`), one per paged read.
+1. SharePoint Online CSOM calls (`ClientContext.ExecuteQueryAsync`), one per paged read.
 2. `SqlBulkCopy` writes to SQL Server.
 3. SQL schema/metadata queries on first run or when new columns appear.
 
@@ -30,18 +30,18 @@ specific hot method that actually shows up.
   SharePoint page size (`Sql:SharePointPageSize`) and the `SqlBulkCopy` batch
   size (`Sql:SqlBulkCopyBatchSize`), which are tuned independently. Larger
   pages cut CSOM round trips; larger bulk batches cut flush overhead.
-- **Flattened column/field mappings** in `SQLInteraction.BuildDictionary` into a
-  contiguous array reused by every row. `BuildInsertBatch` now iterates that
-  array with an index instead of re-enumerating `FNDictionary` for each row.
-- **Reused a single value buffer** for `DataRowCollection.Add`, avoiding a fresh
-  `object[]` allocation per row.
+- **Flattened column/field mappings** in `SQLInteraction.BuildColumns` into a
+  contiguous array reused by every row, instead of re-enumerating
+  `FNDictionary` for each row.
+- **Reused a single value buffer** in `ListItemDataReader` (the forward-only
+  `IDataReader` feeding `SqlBulkCopy`), avoiding a fresh `object[]` per row.
 - **Removed per-row LINQ iterator allocations** in `ConvertFieldValue`:
   multi-value user/lookup fields are joined with a `StringBuilder` loop instead
   of `Select` + `string.Join`.
-- **Batched the schema-evolution lookup** in `UpdateTableDesignAsync`: all
-  existing column names are read with one `INFORMATION_SCHEMA.COLUMNS` query
-  instead of one `COUNT(*)` per column, removing N-1 SQL round trips on wide
-  lists.
+- **Batched the schema-evolution lookup** in `AddMissingColumnsAsync`: all
+  existing column names are read with one `sys.columns` query (shared with
+  the drift check) instead of one `COUNT(*)` per column, removing N-1 SQL
+  round trips on wide lists.
 - **`Application:MaxParallelLists` default raised from 4 to 8.** Independent
   lists are synchronized in parallel; the existing retry policy absorbs
   SharePoint throttling (HTTP 429) if the tenant pushes back.

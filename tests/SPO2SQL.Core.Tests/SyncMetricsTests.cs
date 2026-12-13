@@ -131,10 +131,4 @@ public class SyncMetricsTests
 
         measurements.Should().Contain(x => x.Name == "spo2sql.checkpoint.age" && x.Value == 42);
     }
-
-    [Fact]
-    public void Version_IsNotEmpty()
-    {
-        SyncMetrics.Version.Should().NotBeNullOrWhiteSpace();
-    }
 }

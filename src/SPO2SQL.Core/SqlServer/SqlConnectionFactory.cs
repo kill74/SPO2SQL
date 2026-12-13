@@ -16,6 +16,22 @@ internal static class SqlConnectionFactory
     private static readonly Lazy<TokenCredential> s_credential =
         new(() => new DefaultAzureCredential());
 
+    /// <summary>Credential factory seam (tests substitute a fake credential).</summary>
+    internal static Func<TokenCredential> CredentialFactory { get; set; } = () => s_credential.Value;
+
+    /// <summary>Acquires an Entra access token for Azure SQL with the given credential.</summary>
+    internal static async Task<SqlAuthenticationToken> AcquireAccessTokenAsync(
+        TokenCredential credential, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(credential);
+
+        TokenRequestContext request = new(s_databaseScopes);
+        AccessToken result = await credential
+            .GetTokenAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        return new SqlAuthenticationToken(result.Token, result.ExpiresOn);
+    }
+
     /// <summary>Creates an unopened connection; Entra token acquisition is wired before Open when requested.</summary>
     public static SqlConnection CreateConnection(string connectionString, bool useAzureIdentity)
     {
@@ -36,17 +52,11 @@ internal static class SqlConnectionFactory
         builder.Remove("UID");
         builder.Remove("Password");
         builder.Remove("Pwd");
+        builder.Remove("Integrated Security");
         connection.ConnectionString = builder.ConnectionString;
 
-        TokenCredential credential = s_credential.Value;
-        connection.AccessTokenCallback = async (_, token) =>
-        {
-            TokenRequestContext request = new(s_databaseScopes);
-            AccessToken result = await credential
-                .GetTokenAsync(request, token)
-                .ConfigureAwait(false);
-            return new SqlAuthenticationToken(result.Token, result.ExpiresOn);
-        };
+        connection.AccessTokenCallback = (_, token) =>
+            AcquireAccessTokenAsync(CredentialFactory(), token);
 
         return connection;
     }

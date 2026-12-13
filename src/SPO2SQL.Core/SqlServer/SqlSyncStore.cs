@@ -122,6 +122,16 @@ internal sealed class SqlSyncStore
 
     public string TableName => _tableName;
 
+    /// <summary>Whether this store currently holds the session sync lock.</summary>
+    internal bool SyncLockHeld => _syncLockHeld;
+
+    /// <summary>
+    /// Destroys the pooled physical session behind this store's connection.
+    /// Used when releasing the session applock fails: without this, the
+    /// still-locked session would return to the pool and block other runs.
+    /// </summary>
+    internal void ClearConnectionPool() => SqlConnection.ClearPool(_connection);
+
     private string SafeTable => $"[{Escape(_tableName)}]";
 
     /// <summary>
@@ -225,7 +235,7 @@ SELECT CASE
         try
         {
             await using SqlCommand command = CreateCommand();
-            command.CommandText = @"
+            command.CommandText = $@"
 IF OBJECT_ID(N'[Metadata]', N'U') IS NULL
 BEGIN
     CREATE TABLE [Metadata]
@@ -266,8 +276,13 @@ BEGIN
         [Description] nvarchar(400) NULL
     );
     INSERT INTO [SchemaVersions] ([Version], [AppliedUtc], [Description])
-    VALUES (1, SYSUTCDATETIME(), N'Metadata + SyncRuns (incl. SkippedFields/IgnoredFields) + SyncRuns indexes');
+    VALUES ({CurrentSchemaVersion}, SYSUTCDATETIME(), N'Metadata + SyncRuns (incl. SkippedFields/IgnoredFields) + SyncRuns indexes');
 END
+
+-- Covers databases where [SchemaVersions] pre-exists without the row.
+IF NOT EXISTS (SELECT 1 FROM [SchemaVersions] WHERE [Version] = {CurrentSchemaVersion})
+    INSERT INTO [SchemaVersions] ([Version], [AppliedUtc], [Description])
+    VALUES ({CurrentSchemaVersion}, SYSUTCDATETIME(), N'Metadata + SyncRuns (incl. SkippedFields/IgnoredFields) + SyncRuns indexes');
 
 IF COL_LENGTH(N'[SyncRuns]', N'SkippedFields') IS NULL
     ALTER TABLE [SyncRuns] ADD [SkippedFields] int NOT NULL
@@ -295,24 +310,6 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'[SyncRuns
                 Logger.LogError("[EnsureMetadata] Failed to release schema lock", ex);
             }
         }
-    }
-
-    public async Task<bool> TableExistsAsync(CancellationToken cancellationToken)
-    {
-        await using SqlCommand command = CreateCommand();
-        command.CommandText = "SELECT CASE WHEN OBJECT_ID(@TableName, N'U') IS NULL THEN 0 ELSE 1 END";
-        command.Parameters.Add("@TableName", SqlDbType.NVarChar, 255).Value = SafeTable;
-        object? result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return Convert.ToInt32(result, CultureInfo.InvariantCulture) != 0;
-    }
-
-    public async Task<DateTime?> GetLastSyncDateAsync(CancellationToken cancellationToken)
-    {
-        await using SqlCommand command = CreateCommand();
-        command.CommandText = "SELECT LastRefreshDate FROM Metadata WHERE TableName = @TableName";
-        command.Parameters.Add("@TableName", SqlDbType.NVarChar, 255).Value = _tableName;
-        object? result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return ConvertLastSyncValue(result);
     }
 
     /// <summary>
@@ -395,7 +392,10 @@ SELECT CASE WHEN OBJECT_ID(@TableName, N'U') IS NULL THEN 0 ELSE 1 END,
     /// The first time SourceItemId is added it is backfilled from a legacy ID column,
     /// when present, so old rows can participate in the upsert.
     /// </summary>
-    public async Task AddMissingColumnsAsync(IReadOnlyList<SqlColumn> columns, CancellationToken cancellationToken)
+    public async Task AddMissingColumnsAsync(
+        IReadOnlyList<SqlColumn> columns,
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, string>? existingColumnTypes = null)
     {
         var technical = new[]
         {
@@ -416,7 +416,11 @@ SELECT CASE WHEN OBJECT_ID(@TableName, N'U') IS NULL THEN 0 ELSE 1 END,
             }
         }
 
-        HashSet<string> existing = await GetExistingColumnsAsync(cancellationToken).ConfigureAwait(false);
+        // Reuse the drift check's catalog snapshot when the caller already
+        // fetched it (one sys.columns round trip instead of two).
+        HashSet<string> existing = existingColumnTypes != null
+            ? new HashSet<string>(existingColumnTypes.Keys, StringComparer.OrdinalIgnoreCase)
+            : await GetExistingColumnsAsync(cancellationToken).ConfigureAwait(false);
         bool hadLegacyIdColumn = existing.Contains("ID");
 
         bool addedSourceItemId = false;
@@ -521,8 +525,11 @@ SELECT CASE WHEN OBJECT_ID(@TableName, N'U') IS NULL THEN 0 ELSE 1 END,
         {
             await CreateStagingAsync(cancellationToken).ConfigureAwait(false);
             int totalItems = await bulkCopyAllAsync(cancellationToken).ConfigureAwait(false);
-            await DedupeStagingAsync(cancellationToken).ConfigureAwait(false);
+            // Index before dedupe: the dedupe EXISTS self-join then becomes
+            // an index lookup per staged row instead of a staging scan.
+            // (CreateStagingIndexAsync itself gates on the size threshold.)
             await CreateStagingIndexAsync(totalItems, cancellationToken).ConfigureAwait(false);
+            await DedupeStagingAsync(cancellationToken).ConfigureAwait(false);
 
             if (request.FullSync && totalItems == 0 && !request.AllowEmptyFullSync)
             {
@@ -650,23 +657,33 @@ WHERE s.[SourceItemId] IS NOT NULL
         ApplyRequest request, int totalItems, int updated, int inserted, int softDeleted,
         CancellationToken cancellationToken)
     {
+        // The staged side needs no DISTINCT: DedupeStagingAsync already ran.
+        // The active-not-staged anti-join is only computed for full syncs —
+        // for incremental runs its result is discarded by definition, and
+        // computing it would scan the whole target table on every run,
+        // defeating the incremental path's O(delta) profile.
+        string activeNotStagedSql = request.FullSync
+            ? $@"(SELECT COUNT(*) FROM (SELECT DISTINCT [{SyncColumns.SourceItemId}] AS Id FROM {SafeTable}
+                          WHERE ISNULL([{SyncColumns.IsDeleted}], 0) = 0
+                            AND [{SyncColumns.SourceItemId}] IS NOT NULL) t
+    WHERE NOT EXISTS (SELECT 1 FROM #staging s WHERE s.[{SyncColumns.SourceItemId}] = t.Id))"
+            : "0";
+
         await using SqlCommand command = CreateCommand(_transaction);
         command.CommandText = $@"
 SELECT
-  (SELECT COUNT(*) FROM (SELECT DISTINCT [{SyncColumns.SourceItemId}] AS Id FROM #staging
+  (SELECT COUNT(*) FROM (SELECT [{SyncColumns.SourceItemId}] AS Id FROM #staging
                           WHERE [{SyncColumns.SourceItemId}] IS NOT NULL) s
     WHERE NOT EXISTS (SELECT 1 FROM {SafeTable} t
                        WHERE t.[{SyncColumns.SourceItemId}] = s.Id
                          AND ISNULL(t.[{SyncColumns.IsDeleted}], 0) = 0)),
-  (SELECT COUNT(*) FROM (SELECT DISTINCT [{SyncColumns.SourceItemId}] AS Id FROM {SafeTable}
-                          WHERE ISNULL([{SyncColumns.IsDeleted}], 0) = 0
-                            AND [{SyncColumns.SourceItemId}] IS NOT NULL) t
-    WHERE NOT EXISTS (SELECT 1 FROM #staging s WHERE s.[{SyncColumns.SourceItemId}] = t.Id));";
+  {activeNotStagedSql};";
 
         await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            return;
+            throw new InvalidOperationException(
+                $"Reconciliation check for '{_tableName}' returned no row; refusing to commit unverified.");
         }
 
         int stagedNotActive = reader.GetInt32(0);
@@ -688,24 +705,52 @@ SELECT
 
     /// <summary>
     /// Fails when an existing destination column's type family differs from
-    /// the resolved mapping. Schema evolution is additive-only, so a drifted
-    /// type can never be fixed automatically: surface it at build time
-    /// instead of failing (or truncating) mid-bulk-copy.
+    /// the resolved mapping, or when the existing column is narrower
+    /// (shorter string length / lower precision) than the resolved type.
+    /// Schema evolution is additive-only, so a drifted type can never be
+    /// fixed automatically: surface it at build time instead of failing
+    /// (or truncating) mid-bulk-copy. Wider existing columns are accepted.
+    /// Returns the catalog snapshot (column name to type name) so callers
+    /// can reuse it instead of re-querying sys.columns.
     /// </summary>
-    public async Task ValidateColumnTypesAsync(IReadOnlyList<SqlColumn> columns, CancellationToken cancellationToken)
+    public async Task<IReadOnlyDictionary<string, string>> ValidateColumnTypesAsync(
+        IReadOnlyList<SqlColumn> columns, CancellationToken cancellationToken)
     {
-        IReadOnlyDictionary<string, string> existing = await GetExistingColumnTypesAsync(cancellationToken).ConfigureAwait(false);
+        IReadOnlyDictionary<string, ExistingColumnType> existing =
+            await GetExistingColumnTypesAsync(cancellationToken).ConfigureAwait(false);
 
         var drift = new List<string>();
         foreach (SqlColumn column in columns)
         {
-            if (existing.TryGetValue(column.Name, out string? existingType) &&
-                !string.Equals(
-                    NormalizeBaseSqlType(existingType),
-                    NormalizeBaseSqlType(column.SqlType),
-                    StringComparison.Ordinal))
+            if (!existing.TryGetValue(column.Name, out ExistingColumnType? existingType))
             {
-                drift.Add($"{column.Name}: existing [{existingType}] != resolved {column.SqlType}");
+                continue; // new column: AddMissingColumnsAsync will add it
+            }
+
+            string existingBase = NormalizeBaseSqlType(existingType.TypeName);
+            string resolvedBase = NormalizeBaseSqlType(column.SqlType);
+
+            if (!string.Equals(existingBase, resolvedBase, StringComparison.Ordinal))
+            {
+                drift.Add($"{column.Name}: existing [{existingType.TypeName}] != resolved {column.SqlType}");
+            }
+            else if (IsCharacterType(existingBase) &&
+                     existingType.CharacterLength is int existingLength &&
+                     ParseResolvedLength(column.SqlType) is int resolvedLength &&
+                     existingLength < resolvedLength)
+            {
+                drift.Add(
+                    $"{column.Name}: existing [{existingType.TypeName}] " +
+                    $"({FormatLength(existingLength)}) is narrower than resolved {column.SqlType}");
+            }
+            else if (existingBase == "decimal" &&
+                     ParseResolvedPrecisionScale(column.SqlType) is (int resolvedPrecision, int resolvedScale) &&
+                     (existingType.Precision < resolvedPrecision ||
+                      (existingType.Precision == resolvedPrecision && existingType.Scale < resolvedScale)))
+            {
+                drift.Add(
+                    $"{column.Name}: existing [{existingType.TypeName}] ({existingType.Precision},{existingType.Scale}) " +
+                    $"is narrower than resolved {column.SqlType}");
             }
         }
 
@@ -716,6 +761,64 @@ SELECT
                 ". Existing columns are never altered automatically; migrate the column type manually " +
                 "or drop and recreate the destination table, then re-run.");
         }
+
+        return existing.ToDictionary(
+            kv => kv.Key, kv => kv.Value.TypeName, StringComparer.OrdinalIgnoreCase);
+    }
+
+    private sealed record ExistingColumnType(string TypeName, int? CharacterLength, int Precision, int Scale);
+
+    private static bool IsCharacterType(string baseType) =>
+        baseType is "nvarchar" or "varchar" or "nchar" or "char";
+
+    private static string FormatLength(int length) =>
+        length == int.MaxValue ? "MAX" : length.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>Extracts "(MAX)" / "(100)" from a resolved DDL fragment; null for bare types.</summary>
+    internal static int? ParseResolvedLength(string sqlType)
+    {
+        string? parameters = ExtractTypeParameters(sqlType);
+        if (parameters == null)
+        {
+            return null;
+        }
+
+        parameters = parameters.Trim();
+        if (string.Equals(parameters, "MAX", StringComparison.OrdinalIgnoreCase))
+        {
+            return int.MaxValue;
+        }
+
+        return int.TryParse(parameters, NumberStyles.Integer, CultureInfo.InvariantCulture, out int length)
+            ? length
+            : null;
+    }
+
+    /// <summary>Extracts "(18,2)" precision/scale from a resolved DDL fragment; null when absent.</summary>
+    internal static (int Precision, int Scale)? ParseResolvedPrecisionScale(string sqlType)
+    {
+        string? parameters = ExtractTypeParameters(sqlType);
+        if (parameters == null)
+        {
+            return null;
+        }
+
+        string[] parts = parameters.Split(',');
+        if (parts.Length != 2 ||
+            !int.TryParse(parts[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int precision) ||
+            !int.TryParse(parts[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int scale))
+        {
+            return null;
+        }
+
+        return (precision, scale);
+    }
+
+    private static string? ExtractTypeParameters(string sqlType)
+    {
+        int open = sqlType.IndexOf('(');
+        int close = sqlType.LastIndexOf(')');
+        return open >= 0 && close > open ? sqlType[(open + 1)..close] : null;
     }
 
     /// <summary>Maps a DDL type fragment or catalog type name to its normalized base name.</summary>
@@ -735,13 +838,13 @@ SELECT
         return trimmed == "numeric" ? "decimal" : trimmed;
     }
 
-    private async Task<IReadOnlyDictionary<string, string>> GetExistingColumnTypesAsync(CancellationToken cancellationToken)
+    private async Task<IReadOnlyDictionary<string, ExistingColumnType>> GetExistingColumnTypesAsync(CancellationToken cancellationToken)
     {
-        var types = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var types = new Dictionary<string, ExistingColumnType>(StringComparer.OrdinalIgnoreCase);
 
         await using SqlCommand command = CreateCommand();
         command.CommandText = @"
-SELECT c.name, t.name
+SELECT c.name, t.name, c.max_length, c.precision, c.scale
 FROM sys.columns c
 JOIN sys.types t ON t.user_type_id = c.user_type_id
 WHERE c.object_id = OBJECT_ID(@TableName)";
@@ -749,7 +852,15 @@ WHERE c.object_id = OBJECT_ID(@TableName)";
         await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            types[reader.GetString(0)] = reader.GetString(1);
+            string typeName = reader.GetString(1);
+            int maxLength = reader.GetInt16(2);
+            int? characterLength = IsCharacterType(NormalizeBaseSqlType(typeName))
+                ? (maxLength == -1
+                    ? int.MaxValue
+                    : NormalizeBaseSqlType(typeName) is "nvarchar" or "nchar" ? maxLength / 2 : maxLength)
+                : null;
+            types[reader.GetString(0)] = new ExistingColumnType(
+                typeName, characterLength, reader.GetByte(3), reader.GetByte(4));
         }
 
         return types;
@@ -923,50 +1034,67 @@ VALUES
         }
 
         DateTime cutoff = utcNow.AddDays(-retentionDays);
-        int totalDeleted = 0;
 
         // Batched deletes: one unbounded DELETE would take escalating locks and
         // roll back entirely on timeout, re-doing all work next run. Legacy
         // rows soft-deleted before DeletedUtc existed fall back to Snapshot.
-        while (true)
-        {
-            await using SqlCommand command = CreateCommand();
-            command.CommandText = $@"
-DELETE TOP (500) FROM {SafeTable}
+        // (No index covers the retention predicate, so each batch rescans;
+        // 2000-row batches keep the scan count — and lock hold time — sane.)
+        const int retentionBatchSize = 2000;
+        string deleteSql = $@"
+DELETE TOP ({retentionBatchSize}) FROM {SafeTable}
 WHERE [{SyncColumns.IsDeleted}] = 1
   AND (([{SyncColumns.DeletedUtc}] IS NOT NULL AND [{SyncColumns.DeletedUtc}] < @cutoff)
        OR ([{SyncColumns.DeletedUtc}] IS NULL AND [{SyncColumns.Snapshot}] IS NOT NULL AND [{SyncColumns.Snapshot}] < @cutoff))";
-            command.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = cutoff;
-
-            int deleted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            totalDeleted += deleted;
-            if (deleted < 500)
-            {
-                break;
-            }
-        }
+        int totalDeleted = await ExecuteBatchedDeleteAsync(
+            _connection, _commandTimeoutSeconds, deleteSql, cutoff, retentionBatchSize, cancellationToken)
+            .ConfigureAwait(false);
 
         if (totalDeleted > 0)
         {
             Logger.LogInformation($"[Retention] Hard-deleted {totalDeleted} expired soft-deleted row(s) from {_tableName}.");
         }
 
-        // The same retention window bounds the append-only history table.
-        // Batched for the same reason as the soft-delete purge above: one
-        // unbounded DELETE would take escalating locks on a large history.
+        return totalDeleted;
+    }
+
+    /// <summary>
+    /// Hard-deletes [SyncRuns] history older than <paramref name="cutoffUtc"/>
+    /// in batches. Table-independent; the orchestrator calls this once per
+    /// run instead of once per list. Returns the number of rows purged.
+    /// </summary>
+    public static async Task<int> PurgeSyncRunHistoryAsync(
+        SqlConnection connection, int commandTimeoutSeconds, DateTime cutoffUtc, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+
+        const int purgeBatchSize = 500;
+        return await ExecuteBatchedDeleteAsync(
+            connection, commandTimeoutSeconds,
+            $"DELETE TOP ({purgeBatchSize}) FROM [SyncRuns] WHERE [StartedUtc] < @cutoff",
+            cutoffUtc, purgeBatchSize, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Repeatedly executes a batched DELETE ... WHERE column &lt; @cutoff until a short batch.</summary>
+    private static async Task<int> ExecuteBatchedDeleteAsync(
+        SqlConnection connection, int commandTimeoutSeconds, string commandText,
+        DateTime cutoff, int batchSize, CancellationToken cancellationToken)
+    {
+        int totalDeleted = 0;
         while (true)
         {
-            await using SqlCommand purge = CreateCommand();
-            purge.CommandText = "DELETE TOP (500) FROM [SyncRuns] WHERE [StartedUtc] < @cutoff";
-            purge.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = cutoff;
-            int purged = await purge.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            if (purged < 500)
+            await using SqlCommand command = connection.CreateCommand();
+            command.CommandTimeout = commandTimeoutSeconds;
+            command.CommandText = commandText;
+            command.Parameters.Add("@cutoff", SqlDbType.DateTime2).Value = cutoff;
+
+            int deleted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            totalDeleted += deleted;
+            if (deleted < batchSize)
             {
-                break;
+                return totalDeleted;
             }
         }
-
-        return totalDeleted;
     }
 
     private static void AddRunParameters(SqlCommand command, ApplyRequest request)
@@ -994,8 +1122,12 @@ WHERE [{SyncColumns.IsDeleted}] = 1
     private async Task BackfillSourceItemIdAsync(CancellationToken cancellationToken)
     {
         await using SqlCommand command = CreateCommand();
+        // IF EXISTS probe first: steady-state runs (backfill long done) pay a
+        // read-only scan instead of taking UPDATE locks over the whole table.
         command.CommandText = $@"
 IF COL_LENGTH(@tableName, N'ID') IS NOT NULL
+   AND EXISTS (SELECT 1 FROM {SafeTable}
+               WHERE [{SyncColumns.SourceItemId}] IS NULL AND [ID] IS NOT NULL)
 BEGIN
     UPDATE {SafeTable}
     SET [{SyncColumns.SourceItemId}] = TRY_CONVERT(int, [ID])

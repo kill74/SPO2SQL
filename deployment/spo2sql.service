@@ -15,7 +15,10 @@ ExecStart=/opt/spo2sql/SPO2SQL.Console
 # Run-to-completion job: never auto-restart. Schedule with spo2sql.timer,
 # or start manually with `systemctl start spo2sql.service`.
 Restart=no
-# Allow graceful rollback of an in-flight list (Application:ShutdownTimeoutSeconds, default 300).
+# Allow graceful rollback of an in-flight list. MUST exceed
+# Application:ShutdownTimeoutSeconds (env example sets 300; cap is 3600) —
+# systemd SIGKILLs at this deadline, so raising the app budget without
+# raising this value has no effect.
 TimeoutStopSec=320
 UMask=0077
 

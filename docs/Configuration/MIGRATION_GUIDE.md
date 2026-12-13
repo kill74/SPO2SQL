@@ -1,4 +1,6 @@
 # Configuration Migration Guide: XML ConfigHelper → IOptions\<T>
+> **Historical document.** Written during the original migration; names/APIs below may not match the current codebase. For current configuration guidance see `README.md` and `docs/Configuration/README.md`.
+
 
 ## Overview
 

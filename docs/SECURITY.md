@@ -91,9 +91,10 @@ $env:SPO2SQL_Sql__ConnectionString="Server=prod-sql;Database=ProdDB;Encrypt=true
 **SQL Server Account**:
 - Create dedicated SQL login/user (e.g., `spo2sql_service`)
 - Grant only required permissions:
-  - `db_datareader` - if only reading
-  - `db_datawriter` - if inserting/updating
-  - Specific table permissions instead of database roles
+  - `db_datawriter` (insert/update/upsert the destination tables)
+  - `CREATE TABLE` / `ALTER TABLE` rights on the destination database
+    (schema auto-creation is additive-only; see docs/OPERATIONS.md)
+  - Scope a dedicated login to the destination database, never `db_owner`
 - Use SQL Server authentication with strong password
 - Consider Windows Integrated Security if running on domain-joined server
 
@@ -198,8 +199,8 @@ readable console text is used. There is no file logging in the app itself —
 ship stdout (journald on Linux, your log agent elsewhere) to your aggregator.
 
 **Production Recommendations**:
-- Set `LogLevel.Default` to `"Information"` or higher
-- Use `"UseUtcTimestamp": true` for consistent audit trail
+- Set `Application:LogLevel` to `"Information"` or higher (console timestamps are UTC)
+- Prefer `Application:JsonConsoleLogging=true` for SIEM ingestion
 - Configure log retention (30-90 days minimum)
 - Forward logs to SIEM system (Splunk, Azure Monitor, CloudWatch)
 - Alert on authentication failures, configuration errors, exceptions
@@ -303,7 +304,8 @@ the process exit code.
    [Environment]::SetEnvironmentVariable("SPO2SQL_SharePoint__Password", "new-password-here", "Machine")
    
    # Restart service
-   Restart-Service -Name "SPO2SQLService"
+   # Re-run the scheduled task (it picks up fresh environment variables)
+    Start-ScheduledTask -TaskName "SPO2SQL Sync"
    ```
 
 3. **Verify**:
@@ -569,7 +571,7 @@ the process exit code.
 
 ### Documentation
 
-- **README-MODERNIZATION.md**: Configuration and deployment guide
+- **docs/MODERNIZATION.md**: historical modernization notes (superseded by README/OPERATIONS)
 - **appsettings.json**: Application configuration reference
 - **PROGRESS.md**: Modernization roadmap
 

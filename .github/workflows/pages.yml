@@ -18,8 +18,13 @@ jobs:
   validate:
     name: Validate site
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Verify required files and local links
         shell: bash
@@ -32,6 +37,8 @@ jobs:
           # Every local href/src in index.html must resolve to a file in
           # docs/ — either verbatim or as the Markdown source of a rendered
           # page (OPERATIONS.html <- OPERATIONS.md).
+          grep -oE '(href|src)="[^"]+"' docs/index.html | cut -d'"' -f2 > /tmp/spo2sql-doc-links.txt
+          test -s /tmp/spo2sql-doc-links.txt
           while IFS= read -r target; do
             case "$target" in
               http://*|https://*|'#'*|mailto:*) continue ;;
@@ -47,7 +54,7 @@ jobs:
               test -f "$path" || test -f "$mdpath" || { echo "Missing local asset: $path"; exit 1; }
             fi
             echo "OK: $target"
-          done < <(grep -oE '(href|src)="[^"]+"' docs/index.html | cut -d'"' -f2)
+          done < /tmp/spo2sql-doc-links.txt
 
   deploy:
     name: Deploy to GitHub Pages
@@ -66,6 +73,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Configure Pages
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5

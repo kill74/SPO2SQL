@@ -50,6 +50,8 @@ public class ApplicationOptionsTests
     [InlineData("   ", true)]
     [InlineData("https://hooks.example.test/abc", true)]
     [InlineData("http://localhost:9000/hook", true)]
+    [InlineData("http://127.0.0.1:9000/hook", true)]
+    [InlineData("http://hooks.example.test/hook", false)]
     [InlineData("not-a-url", false)]
     [InlineData("ftp://example.test/x", false)]
     public void Validate_AlertWebhookUrl_AcceptsEmptyOrHttpUrl(string? url, bool valid)
