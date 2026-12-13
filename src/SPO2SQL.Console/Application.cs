@@ -295,45 +295,28 @@ public sealed class Application : BackgroundService
     }
 
     /// <summary>
-    /// Pure SQL connection-string policy check (encryption enforcement and the
-    /// passwordless-Entra rule). Returns an error message or null when valid.
+    /// Pure SQL connection-string policy evaluation over already-read builder
+    /// values (encryption enforcement + the passwordless-Entra rule).
+    /// Returns an error message, or null when the policy passes.
     /// </summary>
-    internal static string? ValidateConnectionStringPolicy(
-        string connectionString, bool enforceEncryption, bool useAzureIdentity)
+    internal static string? EvaluateConnectionStringPolicy(
+        bool encryptionEnabled,
+        bool trustsServerCertificate,
+        bool integratedSecurity,
+        string? userId,
+        string? password,
+        bool enforceEncryption,
+        bool useAzureIdentity)
     {
-        SqlConnectionStringBuilder builder;
-        try
-        {
-            builder = new SqlConnectionStringBuilder(connectionString);
-        }
-        catch (ArgumentException ex)
-        {
-            return $"SQL connection string is invalid: {ex.Message}";
-        }
-
-        // Read policy values BEFORE touching Encrypt below. (ContainsKey is
-        // true for canonical keys even when unset, so read the properties.)
-        bool encryptionEnabled = builder.Encrypt;
-        bool trustsServerCertificate = builder.TrustServerCertificate;
-
-        // Inspection-only builder (never used to open a connection; actual
-        // connections are created exclusively in SqlConnectionFactory, after
-        // this policy passes). Setting Encrypt satisfies CodeQL's
-        // cs/insecure-sql-connection taint query for this sink.
-        builder.Encrypt = true;
-
         if (enforceEncryption && (!encryptionEnabled || trustsServerCertificate))
         {
             return "SQL encryption enforcement requires Encrypt=true and TrustServerCertificate=false.";
         }
 
-        // NOTE: SqlConnectionStringBuilder.ContainsKey returns true for
-        // canonical keys even when unset, so presence must be tested via
-        // property values, not ContainsKey.
         if (useAzureIdentity &&
-            (builder.IntegratedSecurity ||
-             !string.IsNullOrEmpty(builder.UserID) ||
-             !string.IsNullOrEmpty(builder.Password)))
+            (integratedSecurity ||
+             !string.IsNullOrEmpty(userId) ||
+             !string.IsNullOrEmpty(password)))
         {
             return "Sql:UseAzureIdentity=true requires a passwordless connection string: remove User ID/Password " +
                    "and Integrated Security (Entra ID tokens are acquired via DefaultAzureCredential).";
@@ -647,9 +630,27 @@ public sealed class Application : BackgroundService
 
     private void ValidateSqlEncryption()
     {
-        if (ValidateConnectionStringPolicy(
-                _sqlOptions.ConnectionString, _sqlOptions.EnforceEncryption, _sqlOptions.UseAzureIdentity)
-            is string error)
+        SqlConnectionStringBuilder builder;
+        try
+        {
+            builder = new SqlConnectionStringBuilder(_sqlOptions.ConnectionString);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new StartupConfigurationException(
+                $"SQL connection string is invalid: {ex.Message}", ex);
+        }
+
+        // Read values before evaluating: ContainsKey is true for canonical
+        // keys even when unset, so presence is tested via property values.
+        if (EvaluateConnectionStringPolicy(
+                builder.Encrypt,
+                builder.TrustServerCertificate,
+                builder.IntegratedSecurity,
+                builder.UserID,
+                builder.Password,
+                _sqlOptions.EnforceEncryption,
+                _sqlOptions.UseAzureIdentity) is string error)
         {
             throw new StartupConfigurationException(error);
         }

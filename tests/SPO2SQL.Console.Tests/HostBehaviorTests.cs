@@ -1,4 +1,5 @@
 using FluentAssertions;
+using Microsoft.Data.SqlClient;
 using SPO2SQL.Configuration;
 using SPO2SQL.XmlConfig;
 using Xunit;
@@ -122,17 +123,41 @@ public class ConnectionStringPolicyTests
     private const string ValidSecure =
         "Server=sql01;Database=SPO2SQL;Encrypt=true;TrustServerCertificate=false;Integrated Security=true;";
 
+    // Mirrors the instance parse in Application.ValidateSqlEncryption, then
+    // exercises the pure evaluator.
+    private static string? PolicyFor(string connectionString, bool enforceEncryption, bool useAzureIdentity)
+    {
+        SqlConnectionStringBuilder builder;
+        try
+        {
+            builder = new SqlConnectionStringBuilder(connectionString);
+        }
+        catch (ArgumentException ex)
+        {
+            return $"SQL connection string is invalid: {ex.Message}";
+        }
+
+        return Application.EvaluateConnectionStringPolicy(
+            builder.Encrypt,
+            builder.TrustServerCertificate,
+            builder.IntegratedSecurity,
+            builder.UserID,
+            builder.Password,
+            enforceEncryption,
+            useAzureIdentity);
+    }
+
     [Fact]
     public void ValidSecureString_Passes()
     {
-        Application.ValidateConnectionStringPolicy(ValidSecure, enforceEncryption: true, useAzureIdentity: false)
+        PolicyFor(ValidSecure, enforceEncryption: true, useAzureIdentity: false)
             .Should().BeNull();
     }
 
     [Fact]
     public void EncryptDisabled_WhenEnforced_IsError()
     {
-        Application.ValidateConnectionStringPolicy(
+        PolicyFor(
                 "Server=sql01;Database=SPO2SQL;Encrypt=false;TrustServerCertificate=false;",
                 enforceEncryption: true, useAzureIdentity: false)
             .Should().Contain("Encrypt=true");
@@ -141,7 +166,7 @@ public class ConnectionStringPolicyTests
     [Fact]
     public void TrustServerCertificate_WhenEnforced_IsError()
     {
-        Application.ValidateConnectionStringPolicy(
+        PolicyFor(
                 "Server=sql01;Database=SPO2SQL;Encrypt=true;TrustServerCertificate=true;",
                 enforceEncryption: true, useAzureIdentity: false)
             .Should().Contain("Encrypt=true");
@@ -150,7 +175,7 @@ public class ConnectionStringPolicyTests
     [Fact]
     public void EncryptDisabled_WhenNotEnforced_Passes()
     {
-        Application.ValidateConnectionStringPolicy(
+        PolicyFor(
                 "Server=sql01;Database=SPO2SQL;Encrypt=false;",
                 enforceEncryption: false, useAzureIdentity: false)
             .Should().BeNull();
@@ -159,7 +184,7 @@ public class ConnectionStringPolicyTests
     [Fact]
     public void AzureIdentity_WithPassword_IsError()
     {
-        Application.ValidateConnectionStringPolicy(
+        PolicyFor(
                 ValidSecure + "User Id=spo2sql;Password=secret;",
                 enforceEncryption: true, useAzureIdentity: true)
             .Should().Contain("passwordless");
@@ -168,7 +193,7 @@ public class ConnectionStringPolicyTests
     [Fact]
     public void AzureIdentity_WithoutCredentials_Passes()
     {
-        Application.ValidateConnectionStringPolicy(
+        PolicyFor(
                 "Server=sql01;Database=SPO2SQL;Encrypt=true;TrustServerCertificate=false;",
                 enforceEncryption: true, useAzureIdentity: true)
             .Should().BeNull();
@@ -177,14 +202,14 @@ public class ConnectionStringPolicyTests
     [Fact]
     public void AzureIdentity_WithIntegratedSecurity_IsError()
     {
-        Application.ValidateConnectionStringPolicy(ValidSecure, enforceEncryption: true, useAzureIdentity: true)
+        PolicyFor(ValidSecure, enforceEncryption: true, useAzureIdentity: true)
             .Should().Contain("Integrated Security");
     }
 
     [Fact]
     public void InvalidKeyword_IsError()
     {
-        Application.ValidateConnectionStringPolicy(
+        PolicyFor(
                 "Server=sql01;BogusKeyword=1;",
                 enforceEncryption: true, useAzureIdentity: false)
             .Should().Contain("invalid");
