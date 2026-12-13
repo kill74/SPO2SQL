@@ -22,7 +22,7 @@ internal sealed class Program
         {
             Console.ForegroundColor = ConsoleColor.Red;
             Console.WriteLine($"ERROR: {switchError}");
-            Console.WriteLine("Supported switches: --setup-secrets, --validate-only, " +
+            Console.WriteLine("Supported switches: --setup-secrets, --validate-only, --list=<name>, " +
                               "and --Section:Key=value configuration overrides.");
             Console.ResetColor();
             return SyncExitCode.ConfigurationFailure;
@@ -37,6 +37,21 @@ internal sealed class Program
             var exitCode = host.Services.GetRequiredService<SyncExitCode>();
 
             await host.RunAsync();
+
+            // Flush telemetry explicitly: this is a short-lived run-to-completion
+            // process, so the periodic exporter's next tick may never happen
+            // before exit. (Provider disposal on host shutdown also flushes;
+            // this makes the final batch deterministic. Host.RunAsync has
+            // already disposed the host, so tolerate ObjectDisposedException.)
+            try
+            {
+                host.Services.GetService<TracerProvider>()?.ForceFlush(5000);
+                host.Services.GetService<MeterProvider>()?.ForceFlush(5000);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Providers already flushed during host disposal.
+            }
 
             return exitCode.Value;
         }
@@ -74,24 +89,54 @@ internal sealed class Program
 
     // --validate-only is sugar for the Application:ValidateOnly option, which
     // the configuration binder can then read like any other setting.
-    private static string[] NormalizeArgs(string[] args) => args
-        .Select(a =>
+    // --list=<name> (or --list <name>) likewise maps to
+    // Application:ListFilter for single-list canary runs.
+    private static string[] NormalizeArgs(string[] args)
+    {
+        var normalized = new List<string>(args.Length);
+        for (int i = 0; i < args.Length; i++)
         {
+            string a = args[i];
+
             if (string.Equals(a, "--validate-only", StringComparison.OrdinalIgnoreCase))
             {
-                return "--Application:ValidateOnly=true";
+                normalized.Add("--Application:ValidateOnly=true");
+                continue;
             }
 
             if (a.StartsWith("--validate-only=", StringComparison.OrdinalIgnoreCase))
             {
-                return a.EndsWith("=false", StringComparison.OrdinalIgnoreCase)
+                normalized.Add(a.EndsWith("=false", StringComparison.OrdinalIgnoreCase)
                     ? "--Application:ValidateOnly=false"
-                    : "--Application:ValidateOnly=true";
+                    : "--Application:ValidateOnly=true");
+                continue;
             }
 
-            return a;
-        })
-        .ToArray();
+            if (string.Equals(a, "--list", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                {
+                    normalized.Add("--Application:ListFilter=");
+                }
+                else
+                {
+                    normalized.Add($"--Application:ListFilter={args[++i]}");
+                }
+
+                continue;
+            }
+
+            if (a.StartsWith("--list=", StringComparison.OrdinalIgnoreCase))
+            {
+                normalized.Add($"--Application:ListFilter={a["--list=".Length..]}");
+                continue;
+            }
+
+            normalized.Add(a);
+        }
+
+        return normalized.ToArray();
+    }
 
     private static bool HasFlag(string[] args, string name) => args.Any(a =>
         string.Equals(a, name, StringComparison.OrdinalIgnoreCase) ||

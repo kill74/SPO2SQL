@@ -40,84 +40,6 @@ public class RetryPolicy
         _initialDelayMs = initialDelayMs;
     }
 
-    public T ExecuteWithRetry<T>(Func<T> operation, string operationName = "Unknown")
-    {
-        ArgumentNullException.ThrowIfNull(operation);
-
-        int attempt = 0;
-
-        while (attempt <= _maxRetries)
-        {
-            try
-            {
-                if (attempt > 0)
-                {
-                    Logger.LogWarning($"Retry attempt {attempt} of {_maxRetries} for operation '{operationName}'");
-                }
-
-                return operation();
-            }
-            catch (Exception ex) when (IsTransientError(ex) && attempt <= _maxRetries)
-            {
-                attempt++;
-                if (attempt > _maxRetries)
-                {
-                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
-                }
-
-                int delayMs = CalculateBackoffDelay(attempt);
-
-                Logger.LogWarning(
-                    $"Transient error in '{operationName}': {ex.Message}. " +
-                    $"Retrying in {delayMs}ms (attempt {attempt}/{_maxRetries})");
-
-                Thread.Sleep(delayMs);
-            }
-        }
-
-        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
-    }
-
-    public T ExecuteWithRetry<T>(Func<T> operation, CancellationToken cancellationToken, string operationName = "Unknown")
-    {
-        ArgumentNullException.ThrowIfNull(operation);
-
-        int attempt = 0;
-
-        while (attempt <= _maxRetries)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
-            {
-                if (attempt > 0)
-                {
-                    Logger.LogWarning($"Retry attempt {attempt} of {_maxRetries} for operation '{operationName}'");
-                }
-
-                return operation();
-            }
-            catch (Exception ex) when (IsTransientError(ex) && attempt <= _maxRetries)
-            {
-                attempt++;
-                if (attempt > _maxRetries)
-                {
-                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
-                }
-
-                int delayMs = CalculateBackoffDelay(attempt);
-
-                Logger.LogWarning(
-                    $"Transient error in '{operationName}': {ex.Message}. " +
-                    $"Retrying in {delayMs}ms (attempt {attempt}/{_maxRetries})");
-
-                cancellationToken.WaitHandle.WaitOne(delayMs);
-            }
-        }
-
-        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
-    }
-
     /// <summary>
     /// Async variant used by the synchronization pipeline. Delays are cancellation-aware.
     /// </summary>
@@ -183,86 +105,6 @@ public class RetryPolicy
             operationName).ConfigureAwait(false);
     }
 
-    public void ExecuteWithRetry(Action operation, CancellationToken cancellationToken, string operationName = "Unknown")
-    {
-        ArgumentNullException.ThrowIfNull(operation);
-
-        int attempt = 0;
-
-        while (attempt <= _maxRetries)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
-            {
-                if (attempt > 0)
-                {
-                    Logger.LogWarning($"Retry attempt {attempt} of {_maxRetries} for operation '{operationName}'");
-                }
-
-                operation();
-                return;
-            }
-            catch (Exception ex) when (IsTransientError(ex) && attempt <= _maxRetries)
-            {
-                attempt++;
-                if (attempt > _maxRetries)
-                {
-                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
-                }
-
-                int delayMs = CalculateBackoffDelay(attempt);
-
-                Logger.LogWarning(
-                    $"Transient error in '{operationName}': {ex.Message}. " +
-                    $"Retrying in {delayMs}ms (attempt {attempt}/{_maxRetries})");
-
-                cancellationToken.WaitHandle.WaitOne(delayMs);
-            }
-        }
-
-        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
-    }
-
-    public void ExecuteWithRetry(Action operation, string operationName = "Unknown")
-    {
-        ArgumentNullException.ThrowIfNull(operation);
-
-        int attempt = 0;
-
-        while (attempt <= _maxRetries)
-        {
-            try
-            {
-                if (attempt > 0)
-                {
-                    Logger.LogWarning($"Retry attempt {attempt} of {_maxRetries} for operation '{operationName}'");
-                }
-
-                operation();
-                return;
-            }
-            catch (Exception ex) when (IsTransientError(ex) && attempt <= _maxRetries)
-            {
-                attempt++;
-                if (attempt > _maxRetries)
-                {
-                    throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", ex);
-                }
-
-                int delayMs = CalculateBackoffDelay(attempt);
-
-                Logger.LogWarning(
-                    $"Transient error in '{operationName}': {ex.Message}. " +
-                    $"Retrying in {delayMs}ms (attempt {attempt}/{_maxRetries})");
-
-                Thread.Sleep(delayMs);
-            }
-        }
-
-        throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
-    }
-
     /// <summary>
     /// SQL Server / Azure SQL error numbers that are safe to retry: deadlock
     /// victim (1205), command timeout (-2), Azure transient faults and
@@ -292,7 +134,7 @@ public class RetryPolicy
             return sqlEx.Errors.Cast<SqlError>().Any(error => IsTransientSqlErrorNumber(error.Number));
         }
 
-        // Plain HTTP clients (e.g. the Graph spike reader): throttling and
+        // Plain HTTP clients: throttling and
         // gateway statuses are transient by definition. GetRetryAfterDelay
         // only reads WebException headers, so RetryPolicy callers using
         // HttpClient rely on the exponential backoff here.

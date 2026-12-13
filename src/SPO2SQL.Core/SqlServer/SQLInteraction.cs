@@ -78,6 +78,12 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
     /// <summary>Allow a full sync that read 0 items to soft-delete a non-empty target.</summary>
     public bool AllowEmptyFullSync { get; set; }
 
+    /// <summary>Authenticate to SQL with Entra ID instead of a connection-string password.</summary>
+    public bool UseAzureIdentityForSql { get; set; }
+
+    /// <summary>Timeout for transactional apply commands (0 = fall back to CommandTimeoutSeconds).</summary>
+    public int ApplyCommandTimeoutSeconds { get; set; }
+
     /// <summary>Days to keep soft-deleted rows before hard deletion. 0 disables retention.</summary>
     public int SoftDeleteRetentionDays { get; set; }
 
@@ -96,6 +102,15 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
 
     /// <summary>Items that failed to be written during the last transfer.</summary>
     public int FailedItems { get; private set; }
+
+    /// <summary>SharePoint fields present on the list but absent from an explicit column mapping (not synced).</summary>
+    public int SkippedFields { get; private set; }
+
+    /// <summary>Fields excluded by mapping ignore flags or the global ignore list.</summary>
+    public int IgnoredFields { get; private set; }
+
+    /// <summary>Computed fields present on the list (never synced; SharePoint does not allow reading them back this way).</summary>
+    public int ComputedFieldsSkipped { get; private set; }
 
     public Dictionary<string, ColumnMapping>? ColumnMappings { get; private set; }
 
@@ -178,13 +193,13 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
         string connectionString = !string.IsNullOrWhiteSpace(ConnectionString)
             ? ConnectionString
             : ConfigurationReader.GetSqlConnectionString();
-        var connection = new SqlConnection(connectionString);
-        // Track immediately so a failed OpenAsync is cleaned up by Dispose/retry.
-        Connection = connection;
         Logger.Log(1, "[Build] Establishing SQL connection...");
-        await connection.OpenAsync(CancellationToken).ConfigureAwait(false);
+        var connection = await SqlConnectionFactory.CreateOpenConnectionAsync(
+            connectionString, UseAzureIdentityForSql, CancellationToken).ConfigureAwait(false);
+        Connection = connection;
 
-        var store = new SqlSyncStore(connection, ToPascalCase(List.Name, false), CommandTimeoutSeconds);
+        var store = new SqlSyncStore(
+            connection, ToPascalCase(List.Name, false), CommandTimeoutSeconds, ApplyCommandTimeoutSeconds);
         _store = store;
 
         await store.AcquireSyncLockAsync(CancellationToken).ConfigureAwait(false);
@@ -194,6 +209,11 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
 
         (bool tableExists, DateTime? lastSync) =
             await store.GetTableExistsAndLastSyncAsync(CancellationToken).ConfigureAwait(false);
+
+        if (lastSync.HasValue)
+        {
+            SyncMetrics.SetCheckpointAge(List.Name, DateTime.UtcNow - lastSync.Value);
+        }
 
         // Restrict the SharePoint read to the mapped fields when the config
         // has an explicit column mapping. SPOList intersects these with the
@@ -236,6 +256,9 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
         else
         {
             Logger.Log(1, "[Build] Updating existing table: " + TableName);
+            // Drift check runs before any ALTER so a type mismatch aborts the
+            // list cleanly instead of failing mid-bulk-copy (or truncating).
+            await store.ValidateColumnTypesAsync(_columns, CancellationToken).ConfigureAwait(false);
             await store.AddMissingColumnsAsync(_columns, CancellationToken).ConfigureAwait(false);
         }
     }
@@ -339,7 +362,8 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
             await TryRecordSyncRunAsync(store, new SyncRunRecord(
                 runId, TableName, List.Name, mode, "Completed",
                 itemsRead, result.Updated, result.Inserted, result.SoftDeleted,
-                startedUtc, DateTime.UtcNow, stopwatch.ElapsedMilliseconds, null))
+                startedUtc, DateTime.UtcNow, stopwatch.ElapsedMilliseconds, null,
+                SkippedFields, IgnoredFields))
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -351,7 +375,8 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
             await TryRecordSyncRunAsync(store, new SyncRunRecord(
                 runId, TableName, List.Name, mode, "Failed",
                 itemsRead, 0, 0, 0,
-                startedUtc, DateTime.UtcNow, stopwatch.ElapsedMilliseconds, ex.Message))
+                startedUtc, DateTime.UtcNow, stopwatch.ElapsedMilliseconds, ex.Message,
+                SkippedFields, IgnoredFields))
                 .ConfigureAwait(false);
 
             throw;
@@ -380,9 +405,10 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
 
         try
         {
-            await using var connection = new SqlConnection(ConnectionString);
-            await connection.OpenAsync(CancellationToken.None).ConfigureAwait(false);
-            var freshStore = new SqlSyncStore(connection, record.TableName, CommandTimeoutSeconds);
+            await using var connection = await SqlConnectionFactory.CreateOpenConnectionAsync(
+                ConnectionString, UseAzureIdentityForSql, CancellationToken.None).ConfigureAwait(false);
+            var freshStore = new SqlSyncStore(connection, record.TableName, CommandTimeoutSeconds, ApplyCommandTimeoutSeconds);
+            await freshStore.EnsureMetadataTableAsync(CancellationToken.None).ConfigureAwait(false);
             await freshStore.RecordSyncRunAsync(record, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -397,6 +423,12 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
         int processedFields = 0;
         int skippedFields = 0;
         int ignoredFields = 0;
+        int computedFields = 0;
+
+        // BuildAsync re-enters on retry; counters must not accumulate.
+        SkippedFields = 0;
+        IgnoredFields = 0;
+        ComputedFieldsSkipped = 0;
 
         ColumnMappings = ConfigurationReader.GetSelectedColumns(List.Name);
         HashSet<string>? ignoredColumns = ConfigurationReader.GetIgnoredColumns();
@@ -405,6 +437,7 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
         {
             if (field.TypeAsString == "Computed")
             {
+                computedFields++;
                 continue;
             }
 
@@ -443,9 +476,13 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
             }
         }
 
+        SkippedFields = skippedFields;
+        IgnoredFields = ignoredFields;
+        ComputedFieldsSkipped = computedFields;
+
         BuildColumns();
 
-        Logger.Log(1, $"[BuildDictionary] Dictionary built. Processed: {processedFields}, Skipped: {skippedFields}, Ignored: {ignoredFields}");
+        Logger.Log(1, $"[BuildDictionary] Dictionary built. Processed: {processedFields}, Skipped: {skippedFields}, Ignored: {ignoredFields}, Computed skipped: {computedFields}");
     }
 
     /// <summary>
@@ -456,6 +493,8 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
     {
         var columns = new List<SqlColumn>(FNDictionary.Count);
         var fields = new List<(string Column, string Field)>(FNDictionary.Count);
+
+        var unresolved = new List<string>();
 
         foreach (var mapping in FNDictionary)
         {
@@ -468,13 +507,24 @@ internal sealed class SQLInteraction : IDisposable, IAsyncDisposable
             string? sqlType = ResolveSqlType(mapping.Value);
             if (sqlType == null)
             {
-                Logger.LogWarning(
-                    $"Skipping column '{mapping.Key}': no SQL type could be resolved for field type '{mapping.Value.TypeAsString}'.");
+                // Never silently drop a mapped column: the run would report
+                // Completed while data is missing. Collect all offenders so
+                // one throw names every broken mapping.
+                unresolved.Add(
+                    $"column '{mapping.Key}' (field '{mapping.Value.InternalName}', SharePoint type '{mapping.Value.TypeAsString}')");
                 continue;
             }
 
             columns.Add(new SqlColumn(mapping.Key, sqlType));
             fields.Add((mapping.Key, mapping.Value.InternalName));
+        }
+
+        if (unresolved.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "No SQL type could be resolved for mapped field(s): " +
+                string.Join(", ", unresolved) +
+                ". Set a datatype attribute in the XML configuration for these fields or fix the mapping.");
         }
 
         _columns = columns.ToArray();

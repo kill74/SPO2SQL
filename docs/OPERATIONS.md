@@ -14,6 +14,7 @@ freshness.
 | 2 | Configuration invalid (options, legacy XML, SQL encryption policy) | Fix configuration; run `--validate-only` |
 | 3 | Startup health checks or list-access validation failed | Fix connectivity/credentials/permissions |
 | 4 | Partial failure: some lists failed, the rest committed | Fix the named list(s) and re-run; successful lists are already committed |
+| 5 | Already running: another invocation holds a list lock | Nothing to fix; two schedules overlapped. Align the schedule if this repeats |
 
 ## Pre-flight validation
 
@@ -40,6 +41,7 @@ dotnet publish src/SPO2SQL.Console/SPO2SQL.Console.csproj -c Release \
   -r linux-x64 --self-contained false -o /opt/spo2sql
 cp deployment/environment.example /etc/spo2sql/spo2sql.env   # fill in, chmod 600
 mkdir -p /opt/spo2sql/XmlConfig && cp /path/to/UserConfig.xml /opt/spo2sql/XmlConfig/
+# (a ready-to-edit template ships in the publish folder: XmlConfig/UserConfig.sample.xml)
 cp deployment/spo2sql.service deployment/spo2sql.timer /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now spo2sql.timer
 journalctl -u spo2sql.service -f
@@ -54,6 +56,21 @@ not loop. The timer (`OnCalendar=daily`, adjust as needed) triggers runs.
 2. Store secrets as machine/user environment variables with the `SPO2SQL_` prefix (see `deployment/environment.example`), or run `--setup-secrets` once as the service user to populate the DPAPI store.
 3. Create a scheduled task: trigger daily (or hourly), action `SPO2SQL.Console.exe`, start-in = publish folder, run whether logged on or not, stop task after 1 hour if still running.
 4. Set the task to **not** restart on failure more than once — alert on exit codes instead.
+   Or automate steps 3–4 with `deployment/windows/Install-SPO2SQLTask.ps1 -PublishDir <folder> -At 02:00`.
+
+### Docker
+
+```bash
+docker build -t spo2sql:local .
+docker run --rm --env-file /etc/spo2sql/spo2sql.env \
+  -v /opt/spo2sql/XmlConfig:/app/XmlConfig:ro spo2sql:local --validate-only
+docker run --rm --env-file /etc/spo2sql/spo2sql.env \
+  -v /opt/spo2sql/XmlConfig:/app/XmlConfig:ro spo2sql:local
+```
+
+The image runs as the non-root `spo2sql` user and defaults to
+`--validate-only`. Schedule it from cron, Kubernetes CronJob, or your cloud
+scheduler exactly like the systemd/Task Scheduler variants.
 
 ## Monitoring
 
@@ -87,11 +104,19 @@ trending up, repeated health-check failures (exit code 3).
 
 Metrics/traces: set `OTEL_EXPORTER_OTLP_ENDPOINT` to ship to your collector.
 Console telemetry export is development-only (`Application:EnableConsoleTelemetry`).
+The `spo2sql.checkpoint.age` gauge and `spo2sql.lists.failed` counter feed the
+sample alert rules in `deployment/alerts/prometheus-rules.yaml`; the SQL above
+is also collected in `deployment/sql/monitoring-queries.sql`.
+For push-style alerting, set `Application:AlertWebhookUrl` (or
+`SPO2SQL_Application__AlertWebhookUrl`): any non-zero outcome POSTs a small
+JSON payload `{app, exitCode, message, timestampUtc}` (truncated message, no
+secrets) to Teams/Slack/PagerDuty/generic receivers. Alert delivery is
+best-effort with a 10s timeout and never changes the exit code.
 
 ## Canary procedure for new builds
 
 1. Run `--validate-only` on the target host.
-2. Sync a single low-risk list (temporarily point a copy of the XML at it, or use a test site), then compare `SyncRuns` counts and spot-check rows in SQL against SharePoint.
+2. Sync a single low-risk list with `./SPO2SQL.Console --list=<ListName>` (or `--list <SharepointPath>`), then compare `SyncRuns` counts and spot-check rows in SQL against SharePoint.
 3. Check logs for throttling retries; adjust `MaxParallelLists` / `SharePointPageSize` if needed.
 4. Roll out to the full list set.
 

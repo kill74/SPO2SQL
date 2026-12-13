@@ -30,7 +30,7 @@ public class ApplicationOptionsTests
         var options = new ApplicationOptions();
 
         options.Name.Should().Be("SharePoint Sync Tool");
-        options.Version.Should().Be("2.1.0");
+        options.Version.Should().Be("2.2.0");
         options.Environment.Should().Be("Production");
         options.EnableMetrics.Should().BeTrue();
         options.EnableHealthChecks.Should().BeTrue();
@@ -40,6 +40,31 @@ public class ApplicationOptionsTests
         options.EnableTracing.Should().BeTrue();
         options.JsonConsoleLogging.Should().BeFalse();
         options.ShutdownTimeoutSeconds.Should().Be(300);
+        options.AllowLegacyAuthentication.Should().BeFalse();
+        options.AlertWebhookUrl.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("", true)]
+    [InlineData("   ", true)]
+    [InlineData("https://hooks.example.test/abc", true)]
+    [InlineData("http://localhost:9000/hook", true)]
+    [InlineData("not-a-url", false)]
+    [InlineData("ftp://example.test/x", false)]
+    public void Validate_AlertWebhookUrl_AcceptsEmptyOrHttpUrl(string? url, bool valid)
+    {
+        var options = new ApplicationOptions { AlertWebhookUrl = url };
+
+        var results = new List<System.ComponentModel.DataAnnotations.ValidationResult>();
+        System.ComponentModel.DataAnnotations.Validator.TryValidateObject(
+            options,
+            new System.ComponentModel.DataAnnotations.ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        results.Count(r => r.MemberNames.Contains(nameof(ApplicationOptions.AlertWebhookUrl)))
+            .Should().Be(valid ? 0 : 1);
     }
 }
 

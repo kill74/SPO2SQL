@@ -36,6 +36,7 @@ public class SyncExitCodeTests
     [InlineData(SyncExitCode.ConfigurationFailure, 2)]
     [InlineData(SyncExitCode.HealthCheckFailure, 3)]
     [InlineData(SyncExitCode.PartialFailure, 4)]
+    [InlineData(SyncExitCode.AlreadyRunning, 5)]
     public void Fail_WithSpecificCode_SetsThatCode(int code, int expected)
     {
         var exitCode = new SyncExitCode();

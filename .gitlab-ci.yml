@@ -35,7 +35,7 @@ test:
   dependencies:
     - build
   script:
-    - dotnet test --no-build --collect:"XPlat Code Coverage" --results-directory:./TestResults/ --filter "FullyQualifiedName!~IntegrationTests"
+    - dotnet test --no-build --collect:"XPlat Code Coverage" --results-directory:./TestResults/ --filter "FullyQualifiedName!~IntegrationTests&FullyQualifiedName!~LiveTests"
   artifacts:
     paths:
       - ./TestResults/
@@ -57,4 +57,4 @@ nuget_audit:
   stage: security
   script:
     - dotnet restore --force /p:NuGetAudit=true /p:NuGetAuditMode=all /p:NuGetAuditLevel=moderate
-  allow_failure: true
+  allow_failure: false

@@ -663,4 +663,107 @@ WHERE object_id = OBJECT_ID(@table) AND name = @index";
         rows[0].Title.Should().Be("v2-1");
         rows[^1].Title.Should().Be("v2-1005");
     }
+
+    [Fact]
+    public async Task EnsureMetadata_MigratesLegacySyncRunsSchema()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+
+        // Roll the shared metadata schema back to the legacy shape, with one
+        // pre-existing history row that must survive migration untouched.
+        var legacyRunId = Guid.NewGuid();
+        await using (SqlCommand downgrade = connection.CreateCommand())
+        {
+            downgrade.CommandText = @"
+IF OBJECT_ID(N'[SchemaVersions]', N'U') IS NOT NULL DROP TABLE [SchemaVersions];
+IF EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'[SyncRuns]') AND name = N'IX_SyncRuns_StartedUtc')
+    DROP INDEX [IX_SyncRuns_StartedUtc] ON [SyncRuns];
+IF EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'[SyncRuns]') AND name = N'IX_SyncRuns_TableName_StartedUtc')
+    DROP INDEX [IX_SyncRuns_TableName_StartedUtc] ON [SyncRuns];
+IF COL_LENGTH(N'[SyncRuns]', N'SkippedFields') IS NOT NULL
+BEGIN
+    ALTER TABLE [SyncRuns] DROP CONSTRAINT [DF_SyncRuns_SkippedFields];
+    ALTER TABLE [SyncRuns] DROP COLUMN [SkippedFields];
+END
+IF COL_LENGTH(N'[SyncRuns]', N'IgnoredFields') IS NOT NULL
+BEGIN
+    ALTER TABLE [SyncRuns] DROP CONSTRAINT [DF_SyncRuns_IgnoredFields];
+    ALTER TABLE [SyncRuns] DROP COLUMN [IgnoredFields];
+END
+INSERT INTO [SyncRuns]
+    ([RunId], [TableName], [Mode], [Status], [ItemsRead], [ItemsUpdated], [ItemsInserted],
+     [SoftDeleted], [StartedUtc], [DurationMs])
+VALUES (@runId, N'T_LegacyRow', N'Full', N'Completed', 1, 0, 1, 0, SYSUTCDATETIME(), 5);";
+            downgrade.Parameters.AddWithValue("@runId", legacyRunId);
+            await downgrade.ExecuteNonQueryAsync();
+        }
+
+        var store = new SqlSyncStore(connection, "T_LegacyRow", commandTimeoutSeconds: 60);
+        await store.EnsureMetadataTableAsync(CancellationToken.None);
+
+        await using SqlCommand verify = connection.CreateCommand();
+        verify.CommandText = @"
+SELECT
+  (SELECT [SkippedFields] FROM [SyncRuns] WHERE [RunId] = @runId),
+  (SELECT [IgnoredFields] FROM [SyncRuns] WHERE [RunId] = @runId),
+  (SELECT COUNT(*) FROM [SchemaVersions] WHERE [Version] = 1),
+  (SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'[SyncRuns]') AND name = N'IX_SyncRuns_StartedUtc'),
+  (SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'[SyncRuns]') AND name = N'IX_SyncRuns_TableName_StartedUtc');";
+        verify.Parameters.AddWithValue("@runId", legacyRunId);
+        await using SqlDataReader reader = await verify.ExecuteReaderAsync();
+        (await reader.ReadAsync()).Should().BeTrue();
+        reader.GetInt32(0).Should().Be(0, "legacy rows get the default skipped-fields count");
+        reader.GetInt32(1).Should().Be(0, "legacy rows get the default ignored-fields count");
+        reader.GetInt32(2).Should().Be(1, "schema version 1 is stamped");
+        reader.GetInt32(3).Should().Be(1, "IX_SyncRuns_StartedUtc is created");
+        reader.GetInt32(4).Should().Be(1, "IX_SyncRuns_TableName_StartedUtc is created");
+    }
+
+    [Fact]
+    public async Task ValidateColumnTypes_MatchingTypesPass_AndDriftThrows()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Drift";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        Func<Task> matching = () => store.ValidateColumnTypesAsync(Columns, CancellationToken.None);
+        await matching.Should().NotThrowAsync();
+
+        var drifted = new[] { new SqlColumn("Amount", "[bigint]") };
+        Func<Task> drift = () => store.ValidateColumnTypesAsync(drifted, CancellationToken.None);
+        await drift.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*Schema drift*Amount*existing [decimal]*bigint*");
+    }
+
+    [Fact]
+    public async Task RecordSyncRun_PersistsSkippedAndIgnoredCounts()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        SqlSyncStore store = await CreateStoreAsync(connection, "T_Counts");
+
+        var runId = Guid.NewGuid();
+        await store.RecordSyncRunAsync(
+            new SyncRunRecord(
+                runId, "T_Counts", "Counts", "Full", "Completed",
+                10, 1, 9, 0, T1, T1.AddSeconds(1), 1000, null,
+                SkippedFields: 3, IgnoredFields: 2),
+            CancellationToken.None);
+
+        await using SqlCommand command = connection.CreateCommand();
+        command.CommandText = "SELECT [SkippedFields], [IgnoredFields] FROM [SyncRuns] WHERE [RunId] = @runId";
+        command.Parameters.AddWithValue("@runId", runId);
+        await using SqlDataReader reader = await command.ExecuteReaderAsync();
+        (await reader.ReadAsync()).Should().BeTrue();
+        reader.GetInt32(0).Should().Be(3);
+        reader.GetInt32(1).Should().Be(2);
+    }
 }

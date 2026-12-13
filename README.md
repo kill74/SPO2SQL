@@ -27,7 +27,7 @@ incremental watermarks, safe schema evolution, and app-only authentication.
   <a href="https://github.com/kill74/SPO2SQL/stargazers">★ Star</a>
 </p>
 
-<img src="docs/assets/demo.svg" alt="Example SPO2SQL terminal run" width="760" />
+<img src="docs/assets/demo.gif" alt="Animated SPO2SQL terminal run: --validate-only pre-flight, then an incremental sync of 12 lists into SQL Server, exit 0" width="760" />
 
 </div>
 
@@ -83,7 +83,7 @@ The synchronizer is built around a small set of guarantees:
 | Mapping | Per-list and per-column rules for inclusion, exclusion, destination names and SQL types, read from the legacy XML file. |
 | Resilience | Exponential backoff with jitter for transient SharePoint/network failures; cancellation rolls back cleanly. |
 | Authentication | Certificate-based app-only credentials (recommended, MFA/Conditional Access compatible); username/password remains a legacy fallback. |
-| Operations | Startup health checks, `--validate-only` pre-flight, per-run `SyncRuns` history, structured (optional JSON) logging, OpenTelemetry metrics/spans, distinct exit codes (0–4). |
+| Operations | Startup health checks, `--validate-only` pre-flight, per-run `SyncRuns` history, structured (optional JSON) logging, OpenTelemetry metrics/spans, distinct exit codes (0–5, incl. already-running), failure webhook alerts (`Application:AlertWebhookUrl`). |
 
 ---
 
@@ -125,7 +125,6 @@ tests/
   SPO2SQL.Console.Tests/       Options, validation and exit-code tests
   SPO2SQL.IntegrationTests/    SQL Server integration tests (opt-in)
 docs/                          Configuration, security and modernization notes
-SPOtoSQL-Snapshots/            Historical .NET Framework source (reference only)
 ```
 
 ### Key dependencies
@@ -186,7 +185,8 @@ dotnet run --project src/SPO2SQL.Console/SPO2SQL.Console.csproj
 `Application:DailyMode` selects the mode: `true` for incremental sync, `false` for a
 full transfer and reconciliation. Exit codes: `0` success, `1` generic failure,
 `2` configuration invalid, `3` health-check failure, `4` partial failure (some
-lists failed; the rest committed). Run `--validate-only` as a no-write pre-flight.
+lists failed; the rest committed), `5` already-running (another invocation holds a list lock).
+Run `--validate-only` as a no-write pre-flight, or `--list=<name>` to sync one list (canary).
 See [`docs/OPERATIONS.md`](docs/OPERATIONS.md) for deployment, monitoring and
 runbook guidance.
 
@@ -220,7 +220,9 @@ Configuration is resolved in this order (later sources win):
     "EnableMetrics": true,
     "DailyMode": true,
     "MaxParallelLists": 8,
-    "LegacyConfigPath": "XmlConfig/UserConfig.xml"
+    "LegacyConfigPath": "XmlConfig/UserConfig.xml",
+    "AllowLegacyAuthentication": false,
+    "AlertWebhookUrl": ""
   },
   "SharePoint": {
     "SiteUrl": "https://contoso.sharepoint.com/sites/example",
@@ -241,6 +243,7 @@ Configuration is resolved in this order (later sources win):
     "SharePointPageSize": 500,
     "SqlBulkCopyBatchSize": 500,
     "SoftDeleteRetentionDays": 0,
+    "UseAzureIdentity": false,
     "EnforceEncryption": true
   }
 }
@@ -419,8 +422,8 @@ See [`docs/SECURITY.md`](docs/SECURITY.md) for the full guidance.
   then creates the unique filtered index the application creates for new tables).
 - Soft-delete retention is opt-in (`Sql:SoftDeleteRetentionDays`, default off);
   historical `SyncRuns` rows are kept indefinitely.
-- The Microsoft Graph reader is a prototype (`docs/GRAPH-SPIKE.md`) and is
-  not used by the default sync; CSOM remains the production read path.
+- The Microsoft Graph prototype was evaluated and removed (decision record:
+  `docs/GRAPH-SPIKE.md`); CSOM remains the production read path.
 - Live SharePoint integration tests are not part of the automated suite.
 
 ---

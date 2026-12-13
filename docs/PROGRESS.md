@@ -2,8 +2,8 @@
 
 ## Current state (v2.0)
 
-The .NET 8 rewrite is complete and the legacy .NET Framework snapshot in
-`SPOtoSQL-Snapshots/` is kept only as a historical reference.
+The rewrite is complete (.NET 10); the legacy .NET Framework snapshot was
+removed from the repository after the production-readiness hardening pass.
 
 | Area | Status |
 | --- | --- |
@@ -33,9 +33,11 @@ dotnet format SPO2SQL.sln --verify-no-changes --no-restore
 
 The build is warning-free; the unit test suite covers CAML generation, retry
 behaviour (sync and async), configuration binding/validation, XML list mappings,
-logging routing, and exit-code propagation.
+logging routing, and exit-code propagation. (The sync `RetryPolicy` overloads
+were removed; only the async pipeline remains.)
 
 ## Remaining work
 
-- Integration tests against a real SharePoint tenant and SQL Server.
-- Replace the in-house `RetryPolicy` with a Polly resilience pipeline.
+- SQL integration tests run in CI against a containerized SQL Server.
+- Live SharePoint smoke tests (`tests/SPO2SQL.LiveTests`) run weekly when a
+  test tenant's secrets are configured; otherwise they are skipped by design.

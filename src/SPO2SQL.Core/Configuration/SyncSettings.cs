@@ -31,6 +31,12 @@ public sealed record SyncSettings
     /// <summary>Allow a zero-item full sync to soft-delete a non-empty target.</summary>
     public bool AllowEmptyFullSync { get; init; }
 
+    /// <summary>Authenticate to SQL with Entra ID (DefaultAzureCredential) instead of a connection-string password.</summary>
+    public bool UseAzureIdentityForSql { get; init; }
+
+    /// <summary>Timeout for transactional apply commands; resolved by the host (falls back to CommandTimeoutSeconds).</summary>
+    public int ApplyCommandTimeoutSeconds { get; init; } = 300;
+
     public int BatchSize { get; init; } = 500;
 
     /// <summary>Items requested per SharePoint page (fallback already resolved by the host).</summary>

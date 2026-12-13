@@ -181,25 +181,21 @@ The application logs the following security-relevant events:
 
 ### Log Configuration
 
-**appsettings.json**:
+**appsettings.json** (logging is configured by the host, not a `Logging:` section):
+
 ```json
 {
-  "Logging": {
-    "LogLevel": {
-      "Default": "Information",
-      "Microsoft": "Warning",
-      "System": "Warning"
-    },
-    "Console": {
-      "FormatterName": "simple",
-      "FormatterOptions": {
-        "TimestampFormat": "yyyy-MM-dd HH:mm:ss ",
-        "UseUtcTimestamp": true  /* Use UTC for audit logs */
-      }
-    }
+  "Application": {
+    "LogLevel": "Information",
+    "JsonConsoleLogging": true
   }
 }
 ```
+
+`JsonConsoleLogging: true` emits single-line JSON events (timestamped in UTC by
+the console provider) ready for log shippers/SIEM ingestion; otherwise human
+readable console text is used. There is no file logging in the app itself —
+ship stdout (journald on Linux, your log agent elsewhere) to your aggregator.
 
 **Production Recommendations**:
 - Set `LogLevel.Default` to `"Information"` or higher
@@ -217,9 +213,12 @@ The application automatically redacts:
 
 **Example Log Output**:
 ```
-2024-01-15 10:30:45 [Information] SharePoint authentication successful for user: s***@company.com
-2024-01-15 10:30:46 [Information] SQL connection established to database: ProductionDB (encryption: True)
-2024-01-15 10:30:50 [Information] Processed 1,234 items from SharePoint list 'Invoices'
+SharePoint Configuration:
+  Site URL: https://your-tenant.sharepoint.com
+  Username: ******
+  Password: ****** (hidden)
+SQL Server Configuration:
+  Connection String: Server=sql01;Database=SPO2SQL;****** (credentials hidden)
 ```
 
 ### Audit Log Review
@@ -238,6 +237,29 @@ The application automatically redacts:
 - Full security audit of logs
 - Review user access (service account activity)
 - Validate log retention and archival
+
+### Passwordless SQL authentication (Microsoft Entra ID)
+
+Set `Sql:UseAzureIdentity=true` with a passwordless connection string (no
+`User Id`/`Password` keys — startup validation rejects them when this is on).
+Tokens are acquired via `DefaultAzureCredential` (managed identity, workload
+identity, or developer credentials) through a single factory used by the sync
+connection, the health-check probe and history recording.
+
+### Legacy authentication gate
+
+Username/password (ROPC) authentication is **disabled by default**:
+`Application:AllowLegacyAuthentication=false`. Enabling it is an explicit
+opt-in for legacy tenants only, and startup fails closed (exit code 2) without
+it. Username/password authentication is blocked by MFA/Conditional Access in
+most tenants — prefer app-only certificate authentication.
+
+### Failure alert webhook
+
+`Application:AlertWebhookUrl` receives a POST on any non-zero outcome with
+only `{app, exitCode, message (truncated), timestampUtc}`. Delivery is
+best-effort (10s timeout, failures logged and swallowed) and never changes
+the process exit code.
 
 ## Credential Rotation
 
@@ -313,8 +335,8 @@ The application automatically redacts:
 
 3. **Test connection**:
    ```bash
-   # Run application with verbose logging
-   dotnet run -- --verbose
+   # Pre-flight the new connection string without writing data
+   dotnet run --project src/SPO2SQL.Console -- --validate-only
    ```
 
 ### Emergency Credential Rotation
@@ -566,6 +588,6 @@ For security concerns or to report vulnerabilities:
 
 ---
 
-**Document Version**: 1.0  
-**Last Updated**: 2024-01-15  
+**Document Version**: 2.0  
+**Last Updated**: 2026-12-13  
 **Review Schedule**: Quarterly

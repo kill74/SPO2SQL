@@ -10,7 +10,7 @@ public static class SyncTracing
 {
     public const string SourceName = "SPO2SQL";
 
-    public static readonly ActivitySource Source = new(SourceName, "2.0.0");
+    public static readonly ActivitySource Source = new(SourceName, SyncMetrics.Version);
 
     public const string ListTag = "spo2sql.list";
     public const string ModeTag = "spo2sql.mode";

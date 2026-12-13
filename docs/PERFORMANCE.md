@@ -70,11 +70,10 @@ specific hot method that actually shows up.
   for batches over 1000 rows, and a unique filtered index on `SourceItemId`
   for new tables.
 
-- **Microsoft Graph spike** (`docs/GRAPH-SPIKE.md`): a prototype Graph reader
-  (paging + delta queries + CSOM-compatible conversion) exists under
-  `SPO2SQL.Core/SharePoint/Graph/` with fake-HTTP unit tests. It is not wired
-  into the pipeline; if a live benchmark shows the SharePoint read dominating
-  after the optimizations above, Graph delta queries are the next lever.
+- **Microsoft Graph**: evaluated in a spike and not adopted — the prototype
+  was removed (see `docs/GRAPH-SPIKE.md` for the decision record). Revisit only
+  if a live-tenant benchmark shows the CSOM read dominating after the
+  optimizations above.
 
 ## Further tuning knobs (no code change required)
 
