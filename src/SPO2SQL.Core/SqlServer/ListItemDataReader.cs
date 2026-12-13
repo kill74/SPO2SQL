@@ -34,9 +34,17 @@ internal sealed class ListItemDataReader : IDataReader
         _fields = fields;
         _snapshot = snapshot;
         _values = new object?[fields.Length + 2];
-        _fieldTypes = fields
-            .Select(field => ResolveFieldType(columns, field.Column))
-            .ToArray();
+        _fieldTypes = new Type[fields.Length];
+        for (int i = 0; i < fields.Length; i++)
+        {
+            // Columns and fields are parallel arrays by construction
+            // (SQLInteraction.BuildColumns), so the common case is O(1) per
+            // field; the name scan remains as a fallback for direct callers.
+            _fieldTypes[i] = columns != null && i < columns.Count &&
+                string.Equals(columns[i].Name, fields[i].Column, StringComparison.OrdinalIgnoreCase)
+                ? MapSqlTypeToClr(columns[i].SqlType)
+                : ResolveFieldType(columns, fields[i].Column);
+        }
     }
 
     public int FieldCount => _fields.Length + 2;
@@ -166,14 +174,7 @@ internal sealed class ListItemDataReader : IDataReader
             return typeof(object);
         }
 
-        string name = sqlType.Trim();
-        int paren = name.IndexOf('(', StringComparison.Ordinal);
-        if (paren >= 0)
-        {
-            name = name[..paren];
-        }
-
-        name = name.Trim().Trim('[', ']').ToLowerInvariant();
+        string name = SqlSyncStore.NormalizeBaseSqlType(sqlType);
 
         return name switch
         {

@@ -1,9 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
-using System.Linq;
 using System.Runtime.CompilerServices;
-using System.Text;
 using System.Threading;
 using Microsoft.SharePoint.Client;
 using SPO2SQL.Logging;
@@ -29,13 +26,6 @@ public class SPOList : Context
     public FieldCollection Fields { get; set; } = null!;
 
     /// <summary>
-    /// Fully custom CAML. When set, it bypasses the generated query (and its
-    /// ViewFields projection, RowLimit and stable ID ordering), so the caller
-    /// is responsible for paging-compatible ordering and a RowLimit.
-    /// </summary>
-    public string? CAMLQuery { get; set; }
-
-    /// <summary>
     /// Internal field names the caller actually consumes (e.g. the mapped SQL
     /// columns). When set, paging requests only these fields via CAML
     /// ViewFields — intersected with the list's real fields before use, so a
@@ -44,7 +34,7 @@ public class SPOList : Context
     public IReadOnlyList<string>? RequestedFieldInternalNames { get; set; }
 
     /// <summary>
-    /// When set (and <see cref="CAMLQuery"/> is empty), read only items whose
+    /// When set, read only items whose
     /// Modified falls in this inclusive UTC range instead of the whole list.
     /// </summary>
     public DateTime? IncrementalFromUtc { get; set; }
@@ -58,13 +48,13 @@ public class SPOList : Context
 
     /// <summary>
     /// Loads the list object and its fields and prepares the paging query.
-    /// Call this before <see cref="ReadPagesAsync"/> (or <see cref="BuildAsync"/>).
+    /// Call this before <see cref="ReadPagesAsync"/>.
     /// </summary>
     public async Task LoadListMetadataAsync(CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(Name))
         {
-            throw new InvalidOperationException("List 'Name' property must be set before calling BuildAsync()");
+            throw new InvalidOperationException("List 'Name' property must be set before calling LoadListMetadataAsync().");
         }
 
         Logger.Log(2, $"Building list '{Name}' from site '{Site}'");
@@ -157,11 +147,6 @@ public class SPOList : Context
 
     private CamlQuery BuildCamlQuery()
     {
-        if (!string.IsNullOrEmpty(CAMLQuery))
-        {
-            return new CamlQuery { ViewXml = CAMLQuery };
-        }
-
         IReadOnlyList<string>? viewFields = GetEffectiveViewFields();
 
         if (IncrementalFromUtc.HasValue)

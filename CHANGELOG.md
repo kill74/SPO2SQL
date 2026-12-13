@@ -36,6 +36,40 @@ curated summary.
   batched `SyncRuns` retention purge, optional `Sql:ApplyCommandTimeoutSeconds`.
 - Opt-in live SharePoint smoke tests (`tests/SPO2SQL.LiveTests`, weekly CI
   when tenant secrets are configured).
+- Full audit pass (4-agent swarm + verification): empty `--list` can no longer
+  widen to a full sync; lock-held lists no longer write false `Failed` history
+  or failure metrics and are counted correctly in the summary; fixed a
+  `StopAsync` race that could stamp exit 1 on a successful sync; post-commit
+  retention cancellation no longer flips a committed list to Failed; duplicate
+  XML list/column entries are startup errors instead of silent overwrites;
+  health-check cancellation propagates as cancellation (not exit 3);
+  applock release failures destroy the pooled session instead of leaking the
+  lock; `SPOUser` token waits are bounded (120s) and disposal defers to
+  in-flight acquisitions; Entra policy now correctly rejects
+  `Integrated Security`/credential-bearing strings (property-value checks,
+  not `ContainsKey`, which is true for unset canonical keys) and the factory
+  strips `Integrated Security`; schema-version row is stamped on upgraded
+  databases too; drift detection also catches narrower lengths/precisions;
+  duplicate-entry, punctuation-only-name, and CSOM-vs-shutdown timeout
+  validation.
+- Performance: incremental reconciliation no longer computes the discarded
+  full-target anti-join; staging index is created before dedupe;
+  `SyncRuns` purge runs once per run (not per list) with 2000-row retention
+  batches via a shared batched-delete helper; legacy-ID backfill probes
+  before updating; drift catalog snapshot is reused by schema evolution
+  (one `sys.columns` query); per-page reader construction is O(fields);
+  SharePoint token locks are per-scope.
+- Cleanup: removed test-only CAML builders, dead `HealthChecker` verbosity
+  and `ValidateListAccessAsync`, dead store accessors, `SPOList.CAMLQuery`,
+  write-only `SPOUser` credential fields, dead credential getters,
+  `AverageTimePerItem`, `RetryPolicy.ToString`, unused usings/packages
+  (`Logging.Debug`, per-project `Bcl.Cryptography`, test-only `NSubstitute`),
+  duplicate `TargetFramework` declarations, the shipped
+  `appsettings.Development.json`, and tracked IDE files; central packages
+  are the single version source (no `NU1603` suppression). CI gate fails
+  closed on missing coverage packages; Docker base images and the SQL test
+  image are digest-pinned; releases are idempotent with a numeric
+  `FileVersion` derived from the tag.
 
 ### Platform / cleanup
 

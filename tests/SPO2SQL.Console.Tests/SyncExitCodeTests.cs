@@ -47,6 +47,16 @@ public class SyncExitCodeTests
     }
 
     [Fact]
+    public void Fail_WithZero_Throws()
+    {
+        var exitCode = new SyncExitCode();
+
+        Action act = () => exitCode.Fail(0);
+
+        act.Should().Throw<ArgumentOutOfRangeException>();
+    }
+
+    [Fact]
     public void Fail_FirstCodeWins()
     {
         var exitCode = new SyncExitCode();

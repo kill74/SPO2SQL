@@ -1,3 +1,4 @@
+using Azure.Core;
 using FluentAssertions;
 using Microsoft.Data.SqlClient;
 using SPO2SQL.SqlServer;
@@ -22,7 +23,8 @@ public class SqlConnectionFactoryTests
     [Fact]
     public void CreateConnection_WithAzureIdentity_StripsCredentialsAndSetsTokenCallback()
     {
-        using var connection = SqlConnectionFactory.CreateConnection(PasswordConnectionString, useAzureIdentity: true);
+        using var connection = SqlConnectionFactory.CreateConnection(
+            PasswordConnectionString + "Integrated Security=true;", useAzureIdentity: true);
 
         connection.AccessTokenCallback.Should().NotBeNull();
         connection.ConnectionString.Should().NotContain("TopSecret123");
@@ -30,6 +32,36 @@ public class SqlConnectionFactoryTests
         var builder = new SqlConnectionStringBuilder(connection.ConnectionString);
         builder.UserID.Should().BeEmpty();
         builder.Password.Should().BeEmpty();
+        builder.IntegratedSecurity.Should().BeFalse();
+    }
+
+    private sealed class FakeCredential : TokenCredential
+    {
+        public string[]? LastScopes { get; private set; }
+
+        public override AccessToken GetToken(
+            TokenRequestContext request, CancellationToken cancellationToken)
+        {
+            LastScopes = request.Scopes.ToArray();
+            return new AccessToken("fake-token", DateTimeOffset.UtcNow.AddHours(1));
+        }
+
+        public override ValueTask<AccessToken> GetTokenAsync(
+            TokenRequestContext request, CancellationToken cancellationToken) =>
+            new(GetToken(request, cancellationToken));
+    }
+
+    [Fact]
+    public async Task AcquireAccessTokenAsync_RequestsAzureSqlScopeAndReturnsToken()
+    {
+        var credential = new FakeCredential();
+
+        SqlAuthenticationToken token = await SqlConnectionFactory.AcquireAccessTokenAsync(
+            credential, CancellationToken.None);
+
+        token.AccessToken.Should().Be("fake-token");
+        token.ExpiresOn.Should().BeAfter(DateTimeOffset.UtcNow);
+        credential.LastScopes.Should().BeEquivalentTo(["https://database.windows.net/.default"]);
     }
 
     [Theory]

@@ -24,7 +24,7 @@ public static class Logger
         get => Volatile.Read(ref _verboseLevel);
         // Clamp to the documented 1-3 range: 0 or negative would silently
         // suppress even error logging.
-        set => Volatile.Write(ref _verboseLevel, value is >= 1 and <= 3 ? value : 2);
+        internal set => Volatile.Write(ref _verboseLevel, value is >= 1 and <= 3 ? value : 2);
     }
 
     /// <summary>

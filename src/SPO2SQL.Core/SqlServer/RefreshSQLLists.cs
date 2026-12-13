@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using Microsoft.Data.SqlClient;
 using SPO2SQL.Configuration;
 using SPO2SQL.Logging;
 using SPO2SQL.SharePoint;
@@ -45,6 +44,12 @@ internal sealed class RefreshSQLLists
                      string.Equals(kvp.Key, listFilter, StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(kvp.Value.SharepointList.Trim('/'), listFilter.Trim('/'), StringComparison.OrdinalIgnoreCase)))
                 .ToArray() ?? [];
+
+            if (listFilter != null && string.IsNullOrWhiteSpace(listFilter))
+            {
+                throw new InvalidOperationException(
+                    "List filter is set but empty; --list requires a list name or SharePoint path.");
+            }
 
             if (!string.IsNullOrWhiteSpace(listFilter) && activeLists.Length == 0)
             {
@@ -93,8 +98,16 @@ internal sealed class RefreshSQLLists
                     }
                 }).ConfigureAwait(false);
 
+            // History retention is table-independent: purge once per run
+            // (not once per list), best-effort like soft-delete retention.
+            if (settings.SoftDeleteRetentionDays > 0)
+            {
+                await TryPurgeSyncRunHistoryAsync(settings, cancellationToken).ConfigureAwait(false);
+            }
+
+            int succeededLists = activeLists.Length - failedLists - lockHeldLists;
             Logger.LogInformation(
-                $"Sync summary: {activeLists.Length - failedLists}/{activeLists.Length} list(s) succeeded, {failedLists} failed.");
+                $"Sync summary: {succeededLists}/{activeLists.Length} list(s) succeeded, {failedLists} failed, {lockHeldLists} already running (skipped).");
 
             if (failedLists > 0)
             {
@@ -196,6 +209,7 @@ internal sealed class RefreshSQLLists
             }
 
             statistics.TotalItemsProcessed = sqlInteraction.ItemsRead;
+            statistics.SkippedItems = sqlInteraction.SkippedFields;
             statistics.SuccessfulUpdates = sqlInteraction.ProcessedItems;
             statistics.FailedUpdates = sqlInteraction.FailedItems;
             statistics.EndTime = DateTime.UtcNow;
@@ -223,7 +237,11 @@ internal sealed class RefreshSQLLists
                 statistics.EndTime = DateTime.UtcNow;
             }
 
-            if (settings.EnableMetrics)
+            // Lock-held lists are another run's work-in-progress, not this
+            // run's failures: no failure metric and no SyncRuns row.
+            bool lockHeld = ex is SyncLockHeldException;
+
+            if (!lockHeld && settings.EnableMetrics)
             {
                 SyncMetrics.RecordFailure(statistics, listName, daily);
             }
@@ -231,7 +249,7 @@ internal sealed class RefreshSQLLists
             // Apply failures already write their own SyncRuns row inside
             // SQLInteraction; build/setup failures (before the apply) would
             // otherwise leave no history at all. Record those here.
-            if (!applyStarted)
+            if (!applyStarted && !lockHeld)
             {
                 statistics.EndTime = DateTime.UtcNow;
                 await TryRecordBuildFailureAsync(settings, listName, daily, statistics, ex, cancellationToken)
@@ -239,6 +257,33 @@ internal sealed class RefreshSQLLists
             }
 
             throw;
+        }
+    }
+
+    private static async Task TryPurgeSyncRunHistoryAsync(
+        SyncSettings settings, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var connection = await SqlConnectionFactory.CreateOpenConnectionAsync(
+                settings.SqlConnectionString, settings.UseAzureIdentityForSql, cancellationToken).ConfigureAwait(false);
+            int purged = await SqlSyncStore.PurgeSyncRunHistoryAsync(
+                connection,
+                settings.CommandTimeoutSeconds,
+                DateTime.UtcNow.AddDays(-settings.SoftDeleteRetentionDays),
+                cancellationToken).ConfigureAwait(false);
+            if (purged > 0)
+            {
+                Logger.LogInformation($"[Retention] Purged {purged} expired SyncRuns history row(s).");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError("[Retention] SyncRuns history purge failed (sync data unaffected)", ex);
         }
     }
 
@@ -252,15 +297,18 @@ internal sealed class RefreshSQLLists
     {
         try
         {
+            // History recording must survive host cancellation (the failure
+            // that triggered it may be the cancellation itself), so it runs
+            // on CancellationToken.None like the apply-path recorder.
             await using var connection = await SqlConnectionFactory.CreateOpenConnectionAsync(
-                settings.SqlConnectionString, settings.UseAzureIdentityForSql, cancellationToken).ConfigureAwait(false);
+                settings.SqlConnectionString, settings.UseAzureIdentityForSql, CancellationToken.None).ConfigureAwait(false);
 
             var store = new SqlSyncStore(
                 connection,
                 SQLInteraction.ToPascalCase(listName, false),
                 settings.CommandTimeoutSeconds,
                 settings.ApplyCommandTimeoutSeconds);
-            await store.EnsureMetadataTableAsync(cancellationToken).ConfigureAwait(false);
+            await store.EnsureMetadataTableAsync(CancellationToken.None).ConfigureAwait(false);
             await store.RecordSyncRunAsync(
                 new SyncRunRecord(
                     Guid.NewGuid(),
@@ -273,7 +321,7 @@ internal sealed class RefreshSQLLists
                     statistics.EndTime,
                     (long)statistics.Duration.TotalMilliseconds,
                     error.Message),
-                cancellationToken).ConfigureAwait(false);
+                CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception recordException)
         {

@@ -1,6 +1,9 @@
 using System.Reflection;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Trace;
 using SPO2SQL.Configuration;
 using SPO2SQL.Logging;
 using SPO2SQL.Security;
@@ -19,12 +22,14 @@ public sealed class Application : BackgroundService
     private readonly SharePointOptions _sharePointOptions;
     private readonly SqlOptions _sqlOptions;
     private readonly AlertNotifier _alertNotifier;
+    private readonly IServiceProvider _serviceProvider;
 
     public Application(
         ILogger<Application> logger,
         ILoggerFactory loggerFactory,
         IHostApplicationLifetime lifetime,
         SyncExitCode exitCode,
+        IServiceProvider serviceProvider,
         IOptions<ApplicationOptions> appOptions,
         IOptions<SharePointOptions> sharePointOptions,
         IOptions<SqlOptions> sqlOptions)
@@ -33,6 +38,7 @@ public sealed class Application : BackgroundService
         _loggerFactory = loggerFactory;
         _lifetime = lifetime;
         _exitCode = exitCode;
+        _serviceProvider = serviceProvider;
 
         _appOptions = appOptions.Value;
         _sharePointOptions = sharePointOptions.Value;
@@ -67,19 +73,44 @@ public sealed class Application : BackgroundService
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
-        // If the host stops us before ExecuteAsync records success (e.g. the
-        // shutdown timeout fires during a long CSOM request), the process
-        // must not exit 0 for an incomplete synchronization.
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation("{AppName} stopping gracefully...", _appOptions.Name);
+        }
+
+        // Flush telemetry while the providers are still alive (host disposal
+        // happens later): this short-lived process may exit before the
+        // periodic exporter's next tick.
+        FlushTelemetry();
+
+        await base.StopAsync(cancellationToken).ConfigureAwait(false);
+
+        // Judge completion only after ExecuteAsync has actually finished:
+        // checking before the wait races a sync that is committing right as
+        // shutdown is requested and would stamp exit 1 on a success.
         if (!_completed)
         {
             _exitCode.Fail();
         }
 
-        if (_logger.IsEnabled(LogLevel.Information))
+        _alertNotifier.Dispose();
+    }
+
+    /// <summary>Posts the failure webhook (best-effort; see <see cref="AlertNotifier"/>).</summary>
+    private Task NotifyFailureAsync(int exitCode, string message, CancellationToken cancellationToken) =>
+        _alertNotifier.NotifyFailureAsync(exitCode, _appOptions.Name, message, cancellationToken);
+
+    private void FlushTelemetry()
+    {
+        try
         {
-            _logger.LogInformation("{AppName} stopping gracefully...", _appOptions.Name);
+            _serviceProvider.GetService<TracerProvider>()?.ForceFlush(5000);
+            _serviceProvider.GetService<MeterProvider>()?.ForceFlush(5000);
         }
-        await base.StopAsync(cancellationToken).ConfigureAwait(false);
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to flush telemetry on shutdown.");
+        }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -114,6 +145,15 @@ public sealed class Application : BackgroundService
             // Encryption policy is unconditional — it must not depend on
             // whether connectivity health checks happen to be enabled.
             ValidateSqlEncryption();
+
+            if (_sharePointOptions.TimeoutSeconds > _appOptions.ShutdownTimeoutSeconds)
+            {
+                _logger.LogWarning(
+                    "SharePoint:TimeoutSeconds ({CsomTimeout}s) exceeds Application:ShutdownTimeoutSeconds ({ShutdownTimeout}s); " +
+                    "in-flight CSOM requests cannot be cancelled and may be killed at shutdown (their transactions roll back).",
+                    _sharePointOptions.TimeoutSeconds,
+                    _appOptions.ShutdownTimeoutSeconds);
+            }
 
             if (_appOptions.EnableHealthChecks)
             {
@@ -154,42 +194,40 @@ public sealed class Application : BackgroundService
                 "Synchronization partially failed: {Failed} of {Total} list(s) failed. Successful lists are committed; fix the failing list(s) and re-run.",
                 ex.FailedLists,
                 ex.TotalLists);
-            await _alertNotifier.NotifyFailureAsync(
-                SyncExitCode.PartialFailure, _appOptions.Name, ex.Message, CancellationToken.None).ConfigureAwait(false);
+            await NotifyFailureAsync(SyncExitCode.PartialFailure, ex.Message, CancellationToken.None).ConfigureAwait(false);
         }
         catch (SPO2SQL.SqlServer.SyncLockHeldException ex)
         {
             _exitCode.Fail(SyncExitCode.AlreadyRunning);
             _logger.LogWarning(
                 "Another SPO2SQL run is already syncing: {Message}", ex.Message);
-            await _alertNotifier.NotifyFailureAsync(
-                SyncExitCode.AlreadyRunning, _appOptions.Name, ex.Message, CancellationToken.None).ConfigureAwait(false);
+            await NotifyFailureAsync(SyncExitCode.AlreadyRunning, ex.Message, CancellationToken.None).ConfigureAwait(false);
         }
         catch (StartupConfigurationException ex)
         {
             _exitCode.Fail(SyncExitCode.ConfigurationFailure);
             _logger.LogError(ex, "Startup configuration is invalid: {Message}", ex.Message);
-            await _alertNotifier.NotifyFailureAsync(
-                SyncExitCode.ConfigurationFailure, _appOptions.Name, ex.Message, CancellationToken.None).ConfigureAwait(false);
+            await NotifyFailureAsync(SyncExitCode.ConfigurationFailure, ex.Message, CancellationToken.None).ConfigureAwait(false);
         }
         catch (HealthCheckFailedException ex)
         {
             _exitCode.Fail(SyncExitCode.HealthCheckFailure);
             _logger.LogError(ex, "Startup health checks failed: {Message}", ex.Message);
-            await _alertNotifier.NotifyFailureAsync(
-                SyncExitCode.HealthCheckFailure, _appOptions.Name, ex.Message, CancellationToken.None).ConfigureAwait(false);
+            await NotifyFailureAsync(SyncExitCode.HealthCheckFailure, ex.Message, CancellationToken.None).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             _exitCode.Fail();
             _logger.LogWarning("SharePoint to SQL synchronization was cancelled.");
+            await NotifyFailureAsync(
+                SyncExitCode.GenericFailure,
+                "SharePoint to SQL synchronization was cancelled.", CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             _exitCode.Fail();
             _logger.LogError(ex, "Application failed with error: {Message}", ex.Message);
-            await _alertNotifier.NotifyFailureAsync(
-                SyncExitCode.GenericFailure, _appOptions.Name, ex.Message, CancellationToken.None).ConfigureAwait(false);
+            await NotifyFailureAsync(SyncExitCode.GenericFailure, ex.Message, CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {
@@ -216,7 +254,78 @@ public sealed class Application : BackgroundService
               "or set Application:AllowLegacyAuthentication=true to opt in explicitly."
             : null;
 
-    private static bool MatchesListFilter(XmlConfig.ListConfiguration list, string? listFilter) =>
+    /// <summary>
+    /// Returns an error when a list filter is configured but empty/whitespace
+    /// (e.g. a bare <c>--list</c> flag). An empty filter must never silently
+    /// widen to "all lists". Null (unset) is valid.
+    /// </summary>
+    internal static string? ValidateListFilter(string? listFilter) =>
+        listFilter != null && string.IsNullOrWhiteSpace(listFilter)
+            ? "Application:ListFilter is set but empty; --list requires a list name or SharePoint path."
+            : null;
+
+    /// <summary>
+    /// Pure mapped-field check used by --validate-only: every mapped source
+    /// (non-ignored) must exist on the list and must not be Computed.
+    /// <paramref name="fieldTypesByName"/> maps internal name to TypeAsString.
+    /// </summary>
+    internal static List<string> CheckMappedFields(
+        IReadOnlyDictionary<string, XmlConfig.ColumnMapping>? mappings,
+        IReadOnlyDictionary<string, string> fieldTypesByName)
+    {
+        var errors = new List<string>();
+        if (mappings == null)
+        {
+            return errors;
+        }
+
+        foreach (var mapping in mappings.Values.Where(m => !m.Ignore))
+        {
+            if (!fieldTypesByName.TryGetValue(mapping.Source, out string? typeAsString))
+            {
+                errors.Add($"mapped field '{mapping.Source}' does not exist on the list");
+            }
+            else if (string.Equals(typeAsString, "Computed", StringComparison.Ordinal))
+            {
+                errors.Add($"mapped field '{mapping.Source}' is Computed and cannot be synced");
+            }
+        }
+
+        return errors;
+    }
+
+    /// <summary>
+    /// Pure SQL connection-string policy evaluation over already-read builder
+    /// values (encryption enforcement + the passwordless-Entra rule).
+    /// Returns an error message, or null when the policy passes.
+    /// </summary>
+    internal static string? EvaluateConnectionStringPolicy(
+        bool encryptionEnabled,
+        bool trustsServerCertificate,
+        bool integratedSecurity,
+        string? userId,
+        string? password,
+        bool enforceEncryption,
+        bool useAzureIdentity)
+    {
+        if (enforceEncryption && (!encryptionEnabled || trustsServerCertificate))
+        {
+            return "SQL encryption enforcement requires Encrypt=true and TrustServerCertificate=false.";
+        }
+
+        if (useAzureIdentity &&
+            (integratedSecurity ||
+             !string.IsNullOrEmpty(userId) ||
+             !string.IsNullOrEmpty(password)))
+        {
+            return "Sql:UseAzureIdentity=true requires a passwordless connection string: remove User ID/Password " +
+                   "and Integrated Security (Entra ID tokens are acquired via DefaultAzureCredential).";
+        }
+
+        return null;
+    }
+
+    internal static bool MatchesListFilter(XmlConfig.ListConfiguration list, string? listFilter) =>
         string.IsNullOrWhiteSpace(listFilter) ||
         string.Equals(list.Name, listFilter, StringComparison.OrdinalIgnoreCase) ||
         string.Equals(list.SharepointList.Trim('/'), listFilter.Trim('/'), StringComparison.OrdinalIgnoreCase);
@@ -327,15 +436,29 @@ public sealed class Application : BackgroundService
 
         // Semantic validation (missing paths, duplicate destinations) is a
         // startup configuration error, not a mid-run surprise.
-        var validationErrors = ConfigurationReader.ValidateListConfigurations(configurations)
-            .Concat(ConfigurationReader.ValidateColumnMappings(
-                ConfigurationReader.GetSelectedColumns(), "global SelectColumns"))
-            .ToList();
+        List<string> validationErrors;
+        try
+        {
+            validationErrors = ConfigurationReader.ValidateListConfigurations(configurations)
+                .Concat(ConfigurationReader.ValidateColumnMappings(
+                    ConfigurationReader.GetSelectedColumns(), "global SelectColumns"))
+                .ToList();
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new StartupConfigurationException(
+                $"Legacy configuration '{configPath}' column mappings could not be read: {ex.Message}", ex);
+        }
         if (validationErrors.Count > 0)
         {
             throw new StartupConfigurationException(
                 $"Legacy configuration '{configPath}' is invalid: " +
                 string.Join("; ", validationErrors));
+        }
+
+        if (ValidateListFilter(_appOptions.ListFilter) is string listFilterError)
+        {
+            throw new StartupConfigurationException(listFilterError);
         }
 
         if (!string.IsNullOrWhiteSpace(_appOptions.ListFilter) &&
@@ -423,29 +546,14 @@ public sealed class Application : BackgroundService
 
                 await spoList.LoadListMetadataAsync(cancellationToken).ConfigureAwait(false);
 
-                var listFailures = new List<string>();
-                var mappings = XmlConfig.ConfigurationReader.GetSelectedColumns(listName);
-                if (mappings != null)
+                var fieldTypesByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (Microsoft.SharePoint.Client.Field field in spoList.Fields)
                 {
-                    var fieldsByName = new Dictionary<string, Microsoft.SharePoint.Client.Field>(
-                        StringComparer.OrdinalIgnoreCase);
-                    foreach (Microsoft.SharePoint.Client.Field field in spoList.Fields)
-                    {
-                        fieldsByName[field.InternalName] = field;
-                    }
-
-                    foreach (var mapping in mappings.Values.Where(m => !m.Ignore))
-                    {
-                        if (!fieldsByName.TryGetValue(mapping.Source, out var field))
-                        {
-                            listFailures.Add($"mapped field '{mapping.Source}' does not exist on the list");
-                        }
-                        else if (field.TypeAsString == "Computed")
-                        {
-                            listFailures.Add($"mapped field '{mapping.Source}' is Computed and cannot be synced");
-                        }
-                    }
+                    fieldTypesByName[field.InternalName] = field.TypeAsString;
                 }
+
+                var listFailures = CheckMappedFields(
+                    XmlConfig.ConfigurationReader.GetSelectedColumns(listName), fieldTypesByName);
 
                 if (listFailures.Count == 0)
                 {
@@ -522,11 +630,6 @@ public sealed class Application : BackgroundService
 
     private void ValidateSqlEncryption()
     {
-        if (!_sqlOptions.EnforceEncryption)
-        {
-            return;
-        }
-
         SqlConnectionStringBuilder builder;
         try
         {
@@ -537,27 +640,21 @@ public sealed class Application : BackgroundService
             throw new StartupConfigurationException(
                 $"SQL connection string is invalid: {ex.Message}", ex);
         }
-        bool encryptionEnabled = builder.ContainsKey("Encrypt") &&
-            string.Equals(builder["Encrypt"]?.ToString(), "True", StringComparison.OrdinalIgnoreCase);
-        bool trustsServerCertificate = builder.ContainsKey("TrustServerCertificate") &&
-            string.Equals(builder["TrustServerCertificate"]?.ToString(), "True", StringComparison.OrdinalIgnoreCase);
 
-        if (!encryptionEnabled || trustsServerCertificate)
+        // Read values before evaluating: ContainsKey is true for canonical
+        // keys even when unset, so presence is tested via property values.
+        if (EvaluateConnectionStringPolicy(
+                builder.Encrypt,
+                builder.TrustServerCertificate,
+                builder.IntegratedSecurity,
+                builder.UserID,
+                builder.Password,
+                _sqlOptions.EnforceEncryption,
+                _sqlOptions.UseAzureIdentity) is string error)
         {
-            throw new StartupConfigurationException(
-                "SQL encryption enforcement requires Encrypt=true and TrustServerCertificate=false.");
-        }
-
-        if (_sqlOptions.UseAzureIdentity &&
-            (builder.ContainsKey("User ID") || builder.ContainsKey("Password") ||
-             builder.ContainsKey("User Id") || builder.ContainsKey("Pwd")))
-        {
-            throw new StartupConfigurationException(
-                "Sql:UseAzureIdentity=true requires a passwordless connection string: remove User ID/Password " +
-                "(Entra ID tokens are acquired via DefaultAzureCredential).");
+            throw new StartupConfigurationException(error);
         }
     }
-
 
     private static string MaskConnectionString(string connectionString)
     {

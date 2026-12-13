@@ -201,13 +201,20 @@ SELECT [Status], [ItemsUpdated], [DurationMs] FROM [SyncRuns] WHERE [RunId] = @r
             reader.GetInt64(2).Should().Be(2000);
         }
 
-        // The same retention window purges history rows.
+        // Soft-delete retention no longer purges history (the orchestrator
+        // purges SyncRuns once per run); the dedicated purge removes rows
+        // older than the cutoff.
         await store.DeleteExpiredSoftDeletedAsync(30, T2.AddDays(31), CancellationToken.None);
         await using SqlCommand purgeCheck = connection.CreateCommand();
         purgeCheck.CommandText = "SELECT COUNT(*) FROM [SyncRuns] WHERE [RunId] = @runId";
         purgeCheck.Parameters.AddWithValue("@runId", runId);
         Convert.ToInt32(await purgeCheck.ExecuteScalarAsync(), System.Globalization.CultureInfo.InvariantCulture)
-            .Should().Be(0);
+            .Should().Be(1, "per-table retention does not purge history anymore");
+
+        await SqlSyncStore.PurgeSyncRunHistoryAsync(
+            connection, commandTimeoutSeconds: 60, cutoffUtc: T2.AddDays(1), CancellationToken.None);
+        Convert.ToInt32(await purgeCheck.ExecuteScalarAsync(), System.Globalization.CultureInfo.InvariantCulture)
+            .Should().Be(0, "the once-per-run history purge removes expired rows");
     }
 
     [Fact]
@@ -337,7 +344,9 @@ SELECT [Status], [ItemsUpdated], [DurationMs] FROM [SyncRuns] WHERE [RunId] = @r
         };
 
         Func<Task> act = () => ApplyAsync(store, failingRequest);
-        await act.Should().ThrowAsync<Exception>();
+        var failure = await act.Should().ThrowAsync<InvalidOperationException>();
+        failure.Which.Message.Should().Contain("cannot be converted");
+        failure.Which.InnerException!.Message.Should().Contain("truncated");
 
         (await GetCheckpointAsync(connection, table)).Should().Be(T1);
         List<Row> rows = await GetRowsAsync(connection, table);
@@ -362,7 +371,7 @@ SELECT [Status], [ItemsUpdated], [DurationMs] FROM [SyncRuns] WHERE [RunId] = @r
                 await secondConnection.OpenAsync();
                 var second = new SqlSyncStore(secondConnection, table, commandTimeoutSeconds: 60);
                 Func<Task> act = () => second.AcquireSyncLockAsync(CancellationToken.None);
-                await act.Should().ThrowAsync<InvalidOperationException>();
+                await act.Should().ThrowAsync<SyncLockHeldException>();
             }
 
             first.Should().NotBeNull();
@@ -514,7 +523,7 @@ INSERT INTO [{table}] ([Snapshot], [ID], [Title]) VALUES (@snapshot, 7, N'legacy
         var second = new SqlSyncStore(secondConnection, table, commandTimeoutSeconds: 60);
 
         Func<Task> blocked = () => second.AcquireSyncLockAsync(CancellationToken.None);
-        await blocked.Should().ThrowAsync<InvalidOperationException>();
+        await blocked.Should().ThrowAsync<SyncLockHeldException>();
 
         await first.ReleaseSyncLockAsync(CancellationToken.None);
         await second.AcquireSyncLockAsync(CancellationToken.None);
@@ -765,5 +774,166 @@ SELECT
         (await reader.ReadAsync()).Should().BeTrue();
         reader.GetInt32(0).Should().Be(3);
         reader.GetInt32(1).Should().Be(2);
+    }
+
+    [Fact]
+    public async Task ReconciliationMismatch_RollsBackRowsAndCheckpoint()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Reconcile";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        // Swallow every INSERT: the staged row never becomes active, so the
+        // in-transaction reconciliation invariant must roll everything back.
+        await using (SqlCommand trigger = connection.CreateCommand())
+        {
+            trigger.CommandText = $@"
+CREATE TRIGGER [TRG_SwallowInsert_{table}] ON [{table}]
+INSTEAD OF INSERT AS BEGIN SET NOCOUNT ON; END;";
+            await trigger.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            Func<Task> act = () => ApplyAsync(
+                store, Request(T1, T1, Item(1, "one", 1m)) with { FullSync = true });
+            await act.Should().ThrowAsync<InvalidOperationException>()
+                .WithMessage("*Reconciliation failed*");
+
+            (await GetRowsAsync(connection, table)).Should().BeEmpty();
+            (await GetCheckpointAsync(connection, table)).Should().BeNull();
+        }
+        finally
+        {
+            await using SqlCommand cleanup = connection.CreateCommand();
+            cleanup.CommandText = $"DROP TABLE IF EXISTS [{table}];";
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Apply_WithCancelledToken_RollsBackAndDoesNotAdvanceCheckpoint()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Cancelled";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+
+        Func<Task> act = () => store.ApplyAsync(
+            Request(T1, T1, Item(1, "one", 1m)) with { FullSync = true }, cts.Token);
+        await act.Should().ThrowAsync<OperationCanceledException>();
+
+        (await GetRowsAsync(connection, table)).Should().BeEmpty();
+        (await GetCheckpointAsync(connection, table)).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ConcurrentApplyOnSameStore_ThrowsAlreadyInProgress()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_Concurrent";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        var entered = new TaskCompletionSource();
+        var gate = new TaskCompletionSource();
+
+        async IAsyncEnumerable<IReadOnlyList<ISyncItem>> BlockingStream()
+        {
+            entered.TrySetResult();
+            await gate.Task;
+            yield return new ISyncItem[] { Item(1, "one", 1m) };
+        }
+
+        ApplyRequest pagedRequest = Request(T1, T1) with { FullSync = true };
+        Task<ApplyResult> first = store.ApplyPagedAsync(pagedRequest, BlockingStream(), CancellationToken.None);
+        await entered.Task;
+
+        Func<Task> second = () => ApplyAsync(store, Request(T1, T1, Item(2, "two", 2m)));
+        await second.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*already in progress*");
+
+        gate.SetResult();
+        await first;
+
+        (await GetRowsAsync(connection, table)).Should().ContainSingle();
+        (await GetCheckpointAsync(connection, table)).Should().Be(T1);
+    }
+
+    [Fact]
+    public async Task EnsureMetadata_ExistingEmptySchemaVersionsTable_GetsVersionRow()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        await CreateStoreAsync(connection, "T_PartialMeta");
+
+        // Partial state: SchemaVersions table exists but is empty, and the
+        // SyncRuns count columns are missing (forces the migration path).
+        await using SqlCommand downgrade = connection.CreateCommand();
+        downgrade.CommandText = @"
+DROP TABLE IF EXISTS [SchemaVersions];
+CREATE TABLE [SchemaVersions]
+(
+    [Version] int NOT NULL CONSTRAINT [PK_SchemaVersions] PRIMARY KEY,
+    [AppliedUtc] datetime2 NOT NULL,
+    [Description] nvarchar(400) NULL
+);
+IF COL_LENGTH(N'[SyncRuns]', N'SkippedFields') IS NOT NULL
+BEGIN
+    ALTER TABLE [SyncRuns] DROP CONSTRAINT [DF_SyncRuns_SkippedFields];
+    ALTER TABLE [SyncRuns] DROP COLUMN [SkippedFields];
+END";
+        await downgrade.ExecuteNonQueryAsync();
+
+        var store = new SqlSyncStore(connection, "T_PartialMeta", commandTimeoutSeconds: 60);
+        await store.EnsureMetadataTableAsync(CancellationToken.None);
+
+        await using SqlCommand verify = connection.CreateCommand();
+        verify.CommandText = @"
+SELECT COUNT(*) FROM [SchemaVersions] WHERE [Version] = 1";
+        Convert.ToInt32(await verify.ExecuteScalarAsync(), System.Globalization.CultureInfo.InvariantCulture)
+            .Should().Be(1, "the version row is stamped even when the table pre-existed empty");
+    }
+
+    [Fact]
+    public async Task ValidateColumnTypes_NarrowerExistingColumn_Throws()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        const string table = "T_DriftNarrow";
+        SqlSyncStore store = await CreateTableAsync(connection, table);
+
+        // Existing Title is nvarchar(100); resolved wants nvarchar(200).
+        var wider = new[] { new SqlColumn("Title", "[nvarchar](200)") };
+        Func<Task> act = () => store.ValidateColumnTypesAsync(wider, CancellationToken.None);
+        await act.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*Schema drift*Title*narrower*");
+    }
+
+    [Fact]
+    public async Task DeleteExpiredSoftDeleted_RetentionDisabled_ReturnsZero()
+    {
+        _fixture.SkipIfUnavailable();
+
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        SqlSyncStore store = await CreateStoreAsync(connection, "T_RetentionOff");
+
+        (await store.DeleteExpiredSoftDeletedAsync(0, T2, CancellationToken.None)).Should().Be(0);
+        (await store.DeleteExpiredSoftDeletedAsync(-5, T2, CancellationToken.None)).Should().Be(0);
     }
 }

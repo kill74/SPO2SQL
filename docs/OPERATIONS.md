@@ -37,8 +37,11 @@ publish self-contained.
 ### Linux (systemd)
 
 ```bash
+groupadd --system spo2sql && useradd --system --gid spo2sql --home-dir /opt/spo2sql spo2sql
 dotnet publish src/SPO2SQL.Console/SPO2SQL.Console.csproj -c Release \
   -r linux-x64 --self-contained false -o /opt/spo2sql
+chown -R spo2sql:spo2sql /opt/spo2sql
+mkdir -p /etc/spo2sql && chown spo2sql:spo2sql /etc/spo2sql
 cp deployment/environment.example /etc/spo2sql/spo2sql.env   # fill in, chmod 600
 mkdir -p /opt/spo2sql/XmlConfig && cp /path/to/UserConfig.xml /opt/spo2sql/XmlConfig/
 # (a ready-to-edit template ships in the publish folder: XmlConfig/UserConfig.sample.xml)
@@ -54,9 +57,9 @@ not loop. The timer (`OnCalendar=daily`, adjust as needed) triggers runs.
 
 1. Publish `-r win-x64` to a folder writable only by the service account.
 2. Store secrets as machine/user environment variables with the `SPO2SQL_` prefix (see `deployment/environment.example`), or run `--setup-secrets` once as the service user to populate the DPAPI store.
-3. Create a scheduled task: trigger daily (or hourly), action `SPO2SQL.Console.exe`, start-in = publish folder, run whether logged on or not, stop task after 1 hour if still running.
+3. Create a scheduled task: trigger daily (or hourly), action `SPO2SQL.Console.exe`, start-in = publish folder, run whether logged on or not (supply the service account's password in the task properties), stop task after 1 hour if still running.
 4. Set the task to **not** restart on failure more than once — alert on exit codes instead.
-   Or automate steps 3–4 with `deployment/windows/Install-SPO2SQLTask.ps1 -PublishDir <folder> -At 02:00`.
+   Or automate steps 3–4 with `deployment/windows/Install-SPO2SQLTask.ps1 -PublishDir <folder> -At 02:00 -UserName 'CONTOSO\spo2sql-svc' -Credential (Get-Credential)`.
 
 ### Docker
 
@@ -65,7 +68,7 @@ docker build -t spo2sql:local .
 docker run --rm --env-file /etc/spo2sql/spo2sql.env \
   -v /opt/spo2sql/XmlConfig:/app/XmlConfig:ro spo2sql:local --validate-only
 docker run --rm --env-file /etc/spo2sql/spo2sql.env \
-  -v /opt/spo2sql/XmlConfig:/app/XmlConfig:ro spo2sql:local
+  -v /opt/spo2sql/XmlConfig:/app/XmlConfig:ro spo2sql:local --Application:ValidateOnly=false
 ```
 
 The image runs as the non-root `spo2sql` user and defaults to
@@ -128,8 +131,15 @@ best-effort with a 10s timeout and never changes the exit code.
 
 ## Configuration reference
 
-See `docs/Configuration/README.md` for the full option list. Notable
+See `docs/Configuration/README.md` for the full option list; the classes
+`ApplicationOptions`/`SqlOptions`/`SharePointOptions` in
+`src/SPO2SQL.Console/Configuration/` are the source of truth. Notable
 production settings: `Application:DailyMode` (incremental vs full),
+`Application:AllowLegacyAuthentication` (default false; legacy opt-in),
+`Application:AlertWebhookUrl` (failure notifications),
+`Sql:UseAzureIdentity` (passwordless Entra SQL auth),
+`Sql:ApplyCommandTimeoutSeconds`, `Sql:AllowEmptyFullSync`,
+`Application:ShutdownTimeoutSeconds` (keep systemd `TimeoutStopSec` above it),
 `Application:JsonConsoleLogging` (structured logs for shippers),
 `Sql:SoftDeleteRetentionDays` (0 = keep soft-deleted rows forever),
 `Sql:SharePointPageSize` / `Sql:SqlBulkCopyBatchSize` (tune independently).

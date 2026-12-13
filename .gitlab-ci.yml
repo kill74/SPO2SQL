@@ -1,3 +1,6 @@
+# Best-effort mirror of GitHub Actions (.github/workflows/ci.yml is authoritative:
+# it additionally runs the per-assembly coverage ratchet, the SQL integration
+# job, and a Windows matrix).
 image: mcr.microsoft.com/dotnet/sdk:10.0
 
 stages:
@@ -11,7 +14,11 @@ variables:
   DOTNET_NOLOGO: 'true'
 
 cache:
-  key: ${CI_COMMIT_REF_SLUG}
+  key:
+    files:
+      - Directory.Packages.props
+      - '**/*.csproj'
+    prefix: ${CI_COMMIT_REF_SLUG}
   paths:
     - ~/.nuget/packages/
 

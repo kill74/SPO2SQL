@@ -7,10 +7,10 @@ namespace SPO2SQL;
 /// webhook (Teams/Slack/PagerDuty/generic) when a run ends non-zero. Alerting
 /// must never mask the sync outcome, so every failure inside the notifier is
 /// logged and swallowed. Payloads contain only the app name, exit code, the
-/// (truncated) error message and a timestamp — never credentials or connection
-/// strings.
+/// (truncated) error message supplied by the caller, and a timestamp; callers
+/// pass exception messages only, never settings or credentials.
 /// </summary>
-public sealed class AlertNotifier
+public sealed class AlertNotifier : IDisposable
 {
     private static readonly TimeSpan s_timeout = TimeSpan.FromSeconds(10);
 
@@ -30,6 +30,9 @@ public sealed class AlertNotifier
 
     public bool IsConfigured => _webhookUrl != null;
 
+    /// <summary>Disposes the internally owned <see cref="HttpClient"/>.</summary>
+    public void Dispose() => _httpClient.Dispose();
+
     /// <summary>Builds the JSON payload posted to the webhook (secrets-free by construction).</summary>
     public static string BuildPayloadJson(int exitCode, string appName, string message, DateTimeOffset utcNow)
     {
@@ -37,6 +40,10 @@ public sealed class AlertNotifier
         ArgumentNullException.ThrowIfNull(message);
 
         string trimmed = message.Length > 2000 ? message[..2000] : message;
+        if (trimmed.Length > 0 && char.IsHighSurrogate(trimmed[^1]))
+        {
+            trimmed = trimmed[..^1]; // never split a surrogate pair
+        }
         return JsonSerializer.Serialize(new
         {
             app = appName,

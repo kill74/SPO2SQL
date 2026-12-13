@@ -214,7 +214,7 @@ Configuration is resolved in this order (later sources win):
 {
   "Application": {
     "Name": "SPO2SQL",
-    "Version": "2.0.0",
+    "Version": "2.2.0",
     "LogLevel": "Information",
     "EnableHealthChecks": true,
     "EnableMetrics": true,
@@ -252,14 +252,16 @@ Configuration is resolved in this order (later sources win):
 `Sql:BatchSize` is the shared fallback for the SharePoint page size
 (`Sql:SharePointPageSize`) and the number of rows sent per staging bulk-copy batch
 (`Sql:SqlBulkCopyBatchSize`); set either one explicitly to tune the two independently.
-`Application:EnableMetrics` publishes the `SPO2SQL`
-OpenTelemetry meter and activity source; without `OTEL_EXPORTER_OTLP_ENDPOINT` both
-are written to the console.
+`Application:EnableMetrics` / `Application:EnableTracing` publish the `SPO2SQL`
+OpenTelemetry meter and activity source. With `OTEL_EXPORTER_OTLP_ENDPOINT`
+set they ship to your collector; console export is development-only
+(`Application:EnableConsoleTelemetry`), otherwise stdout stays reserved for logs.
 
 Supply secrets outside source control. For local development:
 
 ```bash
 dotnet user-secrets set "Sql:ConnectionString" "Server=...;Encrypt=true;" --project src/SPO2SQL.Console
+# Every key with placeholders: src/SPO2SQL.Console/secrets.json.template
 ```
 
 For scheduled jobs:
@@ -356,7 +358,8 @@ Operational properties:
 | Suite | Command | Scope |
 | --- | --- | --- |
 | Unit | `dotnet test SPO2SQL.sln` | Mapping, CAML, retry, options, logging, reader conversion |
-| SQL integration | `SPO2SQL_TEST_SQL_CONNECTION=... dotnet test tests/SPO2SQL.IntegrationTests` | Staging upsert, checkpoint atomicity, rollback, soft delete, locking, additive migration |
+| SQL integration | `SPO2SQL_TEST_SQL_CONNECTION=... dotnet test tests/SPO2SQL.IntegrationTests` | Staging upsert, checkpoint atomicity, rollback, soft delete, locking, additive migration, reconciliation, drift |
+| Live SharePoint (opt-in) | `dotnet test tests/SPO2SQL.LiveTests` (needs `SPO2SQL_LIVE_SP_*` env) | App-only auth token + list metadata/first-page read against a real tenant |
 
 The integration suite needs a SQL Server instance (a container is enough):
 
@@ -402,7 +405,7 @@ GitHub Pages site.
 - `SharePoint:SiteUrl` must use HTTPS; startup validation rejects plain HTTP.
 - The Windows credential store file is ACL-restricted to the current user in
   addition to being DPAPI-encrypted.
-- Legacy username/password authentication emits an explicit startup warning.
+- Legacy username/password authentication is blocked by default (`Application:AllowLegacyAuthentication=false`); opting in emits an explicit startup warning.
 - Environment-backed secrets survive credential rotation without redeploying
   binaries.
 - Stack traces are logged through the structured logger, not written ad-hoc to
@@ -424,7 +427,8 @@ See [`docs/SECURITY.md`](docs/SECURITY.md) for the full guidance.
   historical `SyncRuns` rows are kept indefinitely.
 - The Microsoft Graph prototype was evaluated and removed (decision record:
   `docs/GRAPH-SPIKE.md`); CSOM remains the production read path.
-- Live SharePoint integration tests are not part of the automated suite.
+- Live SharePoint smoke tests (`tests/SPO2SQL.LiveTests`) are opt-in and run
+  weekly in CI only when test-tenant secrets are configured.
 
 ---
 

@@ -7,3 +7,8 @@
 TestResults/
 docs/_site/
 *.user
+.jules/
+*.pfx
+**/*.env
+**/secrets.json
+**/XmlConfig/UserConfig.xml

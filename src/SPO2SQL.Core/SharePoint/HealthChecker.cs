@@ -6,8 +6,6 @@ namespace SPO2SQL.SharePoint;
 
 public class HealthChecker
 {
-    private readonly int _verbosity;
-
     /// <summary>CSOM request timeout in seconds for SharePoint probes.</summary>
     public int TimeoutSeconds { get; set; } = 120;
 
@@ -41,11 +39,6 @@ public class HealthChecker
         }
     }
 
-    public HealthChecker(int verbosity = 0)
-    {
-        _verbosity = verbosity;
-    }
-
     public async Task<HealthCheckResult> PerformHealthCheckAsync(
         SPOUser spoUser,
         string sharePointUrl,
@@ -54,10 +47,7 @@ public class HealthChecker
     {
         var result = new HealthCheckResult();
 
-        if (_verbosity >= 2)
-        {
-            Logger.Log(2, "Starting health checks...");
-        }
+        Logger.Log(3, "Starting health checks...");
 
         ValidateSPOUserCredentials(spoUser, result);
 
@@ -69,10 +59,7 @@ public class HealthChecker
 
         result.IsHealthy = result.Errors.Count == 0;
 
-        if (_verbosity >= 1)
-        {
-            Logger.Log(1, result.ToString());
-        }
+        Logger.Log(1, result.ToString());
 
         return result;
     }
@@ -141,26 +128,16 @@ public class HealthChecker
             var web = clientContext.Web;
             clientContext.Load(web, w => w.Title);
 
-            try
-            {
-                await clientContext.ExecuteQueryWithCancellationAsync(cancellationToken).ConfigureAwait(false);
-                if (_verbosity >= 3)
-                {
-                    Logger.Log(3, $"✓ SharePoint connectivity verified. Site: {web.Title}");
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                AddError(result, $"SharePoint connection failed: {ex.Message}");
-            }
+            await clientContext.ExecuteQueryWithCancellationAsync(cancellationToken).ConfigureAwait(false);
+            Logger.Log(3, $"✓ SharePoint connectivity verified. Site: {web.Title}");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            AddError(result, $"SharePoint validation error: {ex.Message}");
+            AddError(result, $"SharePoint connection failed: {ex.Message}");
         }
     }
 
@@ -180,84 +157,19 @@ public class HealthChecker
             await using var connection = await SqlServer.SqlConnectionFactory.CreateOpenConnectionAsync(
                 sqlConnectionString, UseAzureIdentity, cancellationToken).ConfigureAwait(false);
 
-            if (_verbosity >= 3)
-            {
-                Logger.Log(3, "✓ SQL Server connectivity verified.");
-            }
-        }
-        catch (SqlException sqlEx)
-        {
-            AddError(result, $"SQL connectivity failed: {sqlEx.Message}");
+            Logger.Log(3, "✓ SQL Server connectivity verified.");
         }
         catch (OperationCanceledException)
         {
             throw;
         }
+        catch (SqlException sqlEx)
+        {
+            AddError(result, $"SQL connectivity failed: {sqlEx.Message}");
+        }
         catch (Exception ex)
         {
             AddError(result, $"SQL validation error: {ex.Message}");
         }
-    }
-
-    public async Task<HealthCheckResult> ValidateListAccessAsync(
-        SPOUser spoUser,
-        string sharePointUrl,
-        string listName,
-        CancellationToken cancellationToken = default)
-    {
-        var result = new HealthCheckResult();
-
-        try
-        {
-            if (string.IsNullOrWhiteSpace(listName))
-            {
-                result.Errors.Add("List name cannot be empty.");
-                result.IsHealthy = false;
-                return result;
-            }
-
-            if (string.IsNullOrWhiteSpace(sharePointUrl))
-            {
-                result.Errors.Add("SharePoint URL cannot be empty.");
-                result.IsHealthy = false;
-                return result;
-            }
-
-            using var clientContext = new ClientContext(sharePointUrl);
-            if (TimeoutSeconds > 0)
-            {
-                clientContext.RequestTimeout = TimeoutSeconds * 1000;
-            }
-
-            spoUser?.ApplyAuthentication(clientContext, sharePointUrl);
-
-            var list = clientContext.Web.Lists.GetByTitle(listName);
-            clientContext.Load(list, l => l.Title, l => l.ItemCount);
-
-            try
-            {
-                await clientContext.ExecuteQueryWithCancellationAsync(cancellationToken).ConfigureAwait(false);
-                if (_verbosity >= 3)
-                {
-                    Logger.Log(3, $"✓ List '{listName}' is accessible ({list.ItemCount} items)");
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                result.Errors.Add($"Cannot access list '{listName}': {ex.Message}");
-                result.IsHealthy = false;
-            }
-        }
-        catch (Exception ex)
-        {
-            result.Errors.Add($"List validation error: {ex.Message}");
-            result.IsHealthy = false;
-        }
-
-        return result;
     }
 }

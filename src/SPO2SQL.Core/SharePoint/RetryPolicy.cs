@@ -85,6 +85,8 @@ public class RetryPolicy
             }
         }
 
+        // Unreachable in practice (the loop only exits via return or the
+        // throw inside catch); satisfies the compiler.
         throw new RetryExhaustedException($"Operation '{operationName}' failed after {_maxRetries + 1} attempts.", null);
     }
 
@@ -166,16 +168,9 @@ public class RetryPolicy
             }
         }
 
-        if (ex.InnerException is WebException webEx)
+        if (ex.InnerException is WebException { Response: not null } webEx)
         {
-            var response = webEx.Response as HttpWebResponse;
-            if (response != null)
-            {
-                return response.StatusCode == HttpStatusCode.ServiceUnavailable ||
-                       response.StatusCode == HttpStatusCode.GatewayTimeout ||
-                       response.StatusCode == HttpStatusCode.RequestTimeout ||
-                       (int)response.StatusCode == 429;
-            }
+            return IsWebExceptionTransient(webEx);
         }
 
         if (ex is TimeoutException)
@@ -279,9 +274,5 @@ public class RetryPolicy
         return Math.Max(100, exponentialDelay + jitter);
     }
 
-    public override string ToString()
-    {
-        return $"RetryPolicy [MaxRetries: {_maxRetries}, InitialDelay: {_initialDelayMs}ms, " +
-               $"MaxBackoff: {CalculateBackoffDelay(_maxRetries)}ms]";
-    }
+
 }

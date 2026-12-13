@@ -60,6 +60,20 @@ public static class ConfigurationReader
         }
     }
 
+    /// <summary>
+    /// Adds an entry or throws when the XML repeats a key. Dictionary
+    /// indexer assignment would silently drop the earlier entry (a list
+    /// could then never sync while the run still exits 0).
+    /// </summary>
+    private static void AddUnique<T>(Dictionary<string, T> map, string key, T value, string description)
+    {
+        if (!map.TryAdd(key, value))
+        {
+            throw new InvalidOperationException(
+                $"Duplicate {description} '{key}' in XML configuration; each entry may appear only once.");
+        }
+    }
+
     private static bool ParseBoolean(string? value, bool defaultValue) =>
         bool.TryParse(value, out bool result) ? result : defaultValue;
 
@@ -168,7 +182,7 @@ public static class ConfigurationReader
                             Ignore = ParseBoolean(ignoreAttr?.Value, false)
                         };
 
-                        columnMappings[mapping.Source] = mapping;
+                        AddUnique(columnMappings, mapping.Source, mapping, "column mapping");
                         Logger.Log(1, $"Added column mapping: {mapping.Source} -> {mapping.Destination} (Ignore: {mapping.Ignore})");
                     }
 
@@ -247,9 +261,6 @@ public static class ConfigurationReader
         }
     }
 
-    public static (string Username, string Password) GetSharePointCredentials() =>
-        CredentialManager.GetSharePointCredentials();
-
     public static string GetSqlConnectionString() =>
         CredentialManager.GetSqlConnectionString();
 
@@ -275,14 +286,14 @@ public static class ConfigurationReader
             }
             if (baseUrlNode == null)
             {
-                Logger.LogDebug("SharePoint BaseUrl not configured in XML, using default.");
+                Logger.LogDebug("SharePoint BaseUrl not configured in XML.");
                 return null;
             }
 
             string baseUrl = baseUrlNode.InnerText.Trim();
             if (string.IsNullOrEmpty(baseUrl))
             {
-                Logger.LogDebug("SharePoint BaseUrl is empty, using default.");
+                Logger.LogDebug("SharePoint BaseUrl is empty in XML.");
                 return null;
             }
 
@@ -337,7 +348,7 @@ public static class ConfigurationReader
                             Columns = GetListColumns(listNode)
                         };
 
-                        listConfigs[listConfig.Name] = listConfig;
+                        AddUnique(listConfigs, listConfig.Name, listConfig, "list");
                     }
 
                     result = listConfigs.Count > 0 ? listConfigs : null;
@@ -391,6 +402,11 @@ public static class ConfigurationReader
             if (string.IsNullOrWhiteSpace(list.SharepointList))
             {
                 errors.Add($"List '{label}' has no 'sharepointlist' path.");
+            }
+
+            if (string.IsNullOrEmpty(SPO2SQL.SqlServer.SQLInteraction.ToPascalCase(label, false)))
+            {
+                errors.Add($"List '{label}' yields an empty SQL table name; rename the list.");
             }
 
             errors.AddRange(ValidateColumnMappings(list.Columns, $"list '{label}'"));
@@ -478,7 +494,7 @@ public static class ConfigurationReader
                 DataType = datatypeAttr?.Value
             };
 
-            columnMappings[mapping.Source] = mapping;
+            AddUnique(columnMappings, mapping.Source, mapping, "column mapping");
         }
 
         return columnMappings.Count > 0 ? columnMappings : null;

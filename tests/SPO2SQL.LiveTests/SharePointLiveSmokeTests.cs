@@ -97,10 +97,14 @@ public class SharePointLiveSmokeTests
 
         Assert.NotEmpty(list.Fields);
 
+        bool sawPage = false;
         await foreach (List<ListItem> page in list.ReadPagesAsync())
         {
+            sawPage = true;
             Assert.True(page.Count <= 10);
             break; // first page only: this is a smoke test, not a sync
         }
+
+        Assert.True(sawPage, "ReadPagesAsync yielded no page at all.");
     }
 }

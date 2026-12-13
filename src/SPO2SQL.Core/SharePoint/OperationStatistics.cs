@@ -31,19 +31,6 @@ public class OperationStatistics
         }
     }
 
-    public double AverageTimePerItem
-    {
-        get
-        {
-            if (TotalItemsProcessed == 0)
-            {
-                return 0;
-            }
-
-            return Duration.TotalMilliseconds / TotalItemsProcessed;
-        }
-    }
-
     public override string ToString()
     {
         return $"Statistics: {TotalItemsProcessed} processed, " +

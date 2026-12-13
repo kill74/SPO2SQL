@@ -85,13 +85,16 @@ public record ApplicationOptions : IValidatableObject
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
         // Null/empty means alerts disabled and is valid; a configured value
-        // must be an absolute http(s) URL. ([Url] alone would reject "".)
+        // must be an absolute HTTPS URL (plain HTTP only for loopback
+        // receivers, since payloads travel off-box). ([Url] alone would
+        // reject "".)
         if (!string.IsNullOrWhiteSpace(AlertWebhookUrl) &&
             (!Uri.TryCreate(AlertWebhookUrl, UriKind.Absolute, out Uri? uri) ||
-             (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)))
+             !(uri.Scheme == Uri.UriSchemeHttps ||
+               (uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback))))
         {
             yield return new ValidationResult(
-                "Alert webhook URL must be an absolute http(s) URL (or empty to disable alerts).",
+                "Alert webhook URL must be an absolute https URL (http allowed only for loopback) or empty to disable alerts.",
                 [nameof(AlertWebhookUrl)]);
         }
     }

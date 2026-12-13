@@ -23,6 +23,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup .NET 10.0
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
@@ -32,11 +34,17 @@ jobs:
       - name: Materialize app-only certificate from secret
         env:
           CERT_B64: ${{ secrets.SPO2SQL_LIVE_SP_CERT_B64 }}
+          SPO2SQL_LIVE_SP_SITE_URL: ${{ secrets.SPO2SQL_LIVE_SP_SITE_URL }}
+          SPO2SQL_LIVE_SP_TENANT_ID: ${{ secrets.SPO2SQL_LIVE_SP_TENANT_ID }}
+          SPO2SQL_LIVE_SP_CLIENT_ID: ${{ secrets.SPO2SQL_LIVE_SP_CLIENT_ID }}
+          SPO2SQL_LIVE_SP_LIST_NAME: ${{ secrets.SPO2SQL_LIVE_SP_LIST_NAME }}
+          SPO2SQL_LIVE_SP_LIST_PATH: ${{ secrets.SPO2SQL_LIVE_SP_LIST_PATH }}
         run: |
-          if [ -z "$CERT_B64" ]; then
-            echo "SPO2SQL_LIVE_SP_CERT_B64 secret is not configured; cannot run live tests."
-            exit 1
-          fi
+          missing=0
+          for v in SPO2SQL_LIVE_SP_SITE_URL SPO2SQL_LIVE_SP_TENANT_ID SPO2SQL_LIVE_SP_CLIENT_ID SPO2SQL_LIVE_SP_LIST_NAME SPO2SQL_LIVE_SP_LIST_PATH CERT_B64; do
+            if [ -z "${!v}" ]; then echo "Required secret $v is not configured."; missing=1; fi
+          done
+          if [ "$missing" -eq 1 ]; then exit 1; fi
           printf '%s' "$CERT_B64" | base64 -d > "$RUNNER_TEMP/spo2sql-live.pfx"
           chmod 600 "$RUNNER_TEMP/spo2sql-live.pfx"
 

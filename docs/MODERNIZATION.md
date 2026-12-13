@@ -1,5 +1,9 @@
 # .NET 8 Modernization Guide
 
+> **Historical document.** This describes the v2.0 (.NET 8-era) modernization.
+> The current production build is .NET 10 (v2.2+); for current guidance see
+> `README.md`, `docs/OPERATIONS.md`, `docs/SECURITY.md`, and `CHANGELOG.md`.
+
 This document explains the modern .NET 8 architecture and how to configure and run the modernized SharePoint Sync Tool.
 
 ## What's New in v2.0

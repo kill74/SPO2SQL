@@ -1,4 +1,6 @@
 # Configuration Modernization Summary
+> **Historical document.** Written during the original migration; names/APIs below may not match the current codebase. For current configuration guidance see `README.md` and `docs/Configuration/README.md`.
+
 
 This document summarizes the IOptions\<T> configuration system implementation.
 

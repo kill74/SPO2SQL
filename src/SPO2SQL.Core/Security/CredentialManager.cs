@@ -41,23 +41,6 @@ public static class CredentialManager
         }
     }
 
-    public static (string Username, string Password) GetSharePointCredentials()
-    {
-        EnsureInitialized();
-
-        foreach (var provider in GetProvidersSnapshot())
-        {
-            var result = provider.GetCredentials();
-            if (result != null && !string.IsNullOrEmpty(result.Value.Username) && !string.IsNullOrEmpty(result.Value.Password))
-            {
-                Logger.Log(2, $"[CredentialManager] Using provider: {provider.GetType().Name}");
-                return (result.Value.Username, result.Value.Password);
-            }
-        }
-
-        throw new InvalidOperationException("No credential provider returned valid SharePoint credentials.");
-    }
-
     public static string GetSqlConnectionString()
     {
         EnsureInitialized();

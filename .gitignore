@@ -368,6 +368,8 @@ FodyWeavers.xsd
 # User-specific configuration files with sensitive credentials
 **/XmlConfig/UserConfig*.xml
 !**/XmlConfig/UserConfig.sample.xml
+**/secrets.json
+*.env
 
 # GitHub Pages (Jekyll) build output
 _site/
