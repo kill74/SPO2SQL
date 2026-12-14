@@ -71,6 +71,9 @@ curated summary.
   image are digest-pinned; releases are idempotent with a numeric
   `FileVersion` derived from the tag.
 
+- Interactive terminal progress (spinner + per-list progress bar) when stdout
+  is a TTY and JSON logging is off; scheduled/redirected runs unchanged.
+
 ### Platform / cleanup
 
 - Removed dead code: `SPOtoSQL-Snapshots/`, the unwired Microsoft Graph
