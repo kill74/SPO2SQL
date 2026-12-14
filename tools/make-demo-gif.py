@@ -3,12 +3,13 @@
 
 The animation is timeline-driven at a constant 30 fps (no metronome typing):
 keystrokes arrive in bursts with word-boundary pauses and the odd thinking
-pause — including one typo the "operator" notices and backspaces away.
-Output phases use a braille spinner and an eased progress bar, lines cascade
-in with small staggers, and the end card crossfades in/out for a seamless loop.
+pause — reading the output for a beat before the next command.
+Output phases use a rotating-arc spinner and an eased progress bar, lines
+cascade in with small staggers, and transitions dip through the background
+color (never a double-exposure blend) for a seamless loop.
 
 Storyboard (~14 s):
-  1. `./SPO2SQL.Console --validate-only` (typo, corrected) — health checks pass.
+  1. `./SPO2SQL.Console --validate-only` — health checks pass.
   2. `./SPO2SQL.Console` — incremental sync streams three lists into SQL.
   3. Summary + exit 0, then a SharePoint -> SPO2SQL -> SQL end card.
 
@@ -32,6 +33,7 @@ OUT = ROOT / "docs" / "assets" / "demo.gif"
 
 W, H = 960, 540
 FPS = 30
+DIP_SECONDS = 0.7  # dip-to-background transition duration
 BG = (11, 18, 32)  # #0b1220
 HEADER = (17, 24, 39)  # #111827
 BORDER = (30, 41, 59)  # #1e293b
@@ -201,7 +203,9 @@ class Timeline:
         self.rng = random.Random(20261214)
         self.events: list[tuple[float, str, object]] = []  # (time, kind, payload)
         self.spinner_windows: list[tuple[float, float, str]] = []  # (start, end, label)
-        self.progress_window: tuple[float, float] | None = None
+        self.progress_window: tuple[float, float, int] | None = (
+            None  # (start, end, total lists)
+        )
         self.t = 0.4  # initial idle beat before first keystroke
 
     # -- scheduling helpers -------------------------------------------------
@@ -218,11 +222,7 @@ class Timeline:
         prev = ""
         for i, ch in enumerate(keys):
             self.t += self._human_delay(prev, i, scale)
-            if ch == "\b":
-                self.t += 0.06  # backspaces come fast…
-                self.events.append((self.t, "backspace", None))
-            else:
-                self.events.append((self.t, "key", ch))
+            self.events.append((self.t, "key", ch))
             prev = ch
 
     def hesitate(self, seconds: float) -> None:
@@ -250,8 +250,6 @@ class Timeline:
                 break
             if kind == "key":
                 partial += str(payload)
-            elif kind == "backspace":
-                partial = partial[:-1]
             elif kind == "enter":
                 lines.append((f"$ {partial}", "text", "reg"))
                 partial = ""
@@ -263,21 +261,26 @@ class Timeline:
         # Dynamic spinner line (in place of the next output line).
         spinner_label = None
         spinner_start = 0.0
+        spinner_end = 0.0
         for start, end, label in self.spinner_windows:
             if start <= t < end:
                 spinner_label = label
                 spinner_start = start
+                spinner_end = end
                 break
 
-        # Dynamic progress line during the sync phase.
+        # Dynamic progress line during the sync phase: completed lists plus
+        # the in-flight list's own fraction (accurate at every instant).
         progress_fraction = None
         if (
             self.progress_window
             and self.progress_window[0] <= t < self.progress_window[1]
         ):
-            start, end = self.progress_window
-            raw = min(1.0, max(0.0, (t - start) / max(end - start, 0.01)))
-            progress_fraction = raw * raw * (3 - 2 * raw)  # smoothstep ease
+            completed = sum(1 for text, _, _ in lines if "[ ok ]" in text)
+            intra = 0.0
+            if spinner_label and spinner_end > spinner_start:
+                intra = min(1.0, (t - spinner_start) / (spinner_end - spinner_start))
+            progress_fraction = min(1.0, (completed + intra) / self.progress_window[2])
 
         draw_lines(img, lines)
         next_index = len(lines)
@@ -324,12 +327,8 @@ def build_timeline() -> tuple[Timeline, float, float, float]:
     """Returns (timeline, fade_out_start, card_start, total_duration)."""
     tl = Timeline()
 
-    # --- Command 1: --validate-only, typed with a noticed typo -------------
-    tl.type_keys("./SPO2SQL.Console --validte-only")
-    tl.hesitate(0.38)  # notices the typo
-    tl.type_keys("\b" * 7, scale=0.7)  # backspaces "-onlyte"
-    tl.hesitate(0.18)
-    tl.type_keys("ate-only", scale=0.85)
+    # --- Command 1: --validate-only ---------------------------------------
+    tl.type_keys("./SPO2SQL.Console --validate-only")
     tl.enter()
 
     # Health checks: spinner, then cascading results.
@@ -352,16 +351,16 @@ def build_timeline() -> tuple[Timeline, float, float, float]:
         tl.spinner(f"Syncing {name}…", 0.55)
         tl.line(f"  [ ok ] {name:<12} → {rows:>7} rows", "green")
         tl.t += 0.12
-    tl.progress_window = (sync_start, tl.t)
+    tl.progress_window = (sync_start, tl.t, len(lists))
     tl.line("[info] Sync summary: 12/12 succeeded, 0 failed", "sky")
     tl.t += 0.18
     tl.line("[done] exit 0  ·  checkpoint committed", "green", bold=True)
     tl.t += 0.5
+    tl.t += 0.9  # prompt idle beat (cursor blinking) before the transition
     fade_out_start = tl.t
-    tl.t += 1.3  # prompt idle beat (cursor blinking) before the end card
-    card_start = tl.t
-    tl.t += 2.4  # end-card hold
-    total = tl.t + 0.5  # fade back to the loop start
+    card_start = fade_out_start + DIP_SECONDS
+    tl.t = card_start + 2.4  # end-card hold
+    total = tl.t + DIP_SECONDS  # dip back to the loop start
     return tl, fade_out_start, card_start, total
 
 
@@ -373,14 +372,18 @@ def main() -> None:
     frame_count = int(total * FPS)
     card = end_card_frame()
     first_frame = timeline.render(0.0)
+    final_terminal = timeline.render(fade_out_start)
+    background = Image.new("RGB", (W, H), BG)
 
-    preferred_tmp = Path("/tmp/opencode")
-    frames_dir = Path(
-        tempfile.mkdtemp(
-            prefix="spo2sql-gif-",
-            dir=str(preferred_tmp) if preferred_tmp.is_dir() else None,
-        )
-    )
+    def dip(source: Image.Image, target: Image.Image, progress: float) -> Image.Image:
+        """Fade source out to the background color, then target in (no ghosting)."""
+        if progress < 0.5:
+            return Image.blend(source, background, progress * 2)
+        return Image.blend(background, target, (progress - 0.5) * 2)
+
+    # Build frames next to the repo (persistent disk, no tmpfs quotas);
+    # the finally block always removes the directory afterwards.
+    frames_dir = Path(tempfile.mkdtemp(prefix=".demo-gif-", dir=ROOT))
     try:
         for i in range(frame_count):
             t = i / FPS
@@ -388,12 +391,12 @@ def main() -> None:
                 img = timeline.render(t)
             elif t < card_start:
                 alpha = (t - fade_out_start) / max(card_start - fade_out_start, 0.01)
-                img = Image.blend(timeline.render(fade_out_start), card, alpha)
-            elif t < total - 0.5:
+                img = dip(final_terminal, card, alpha)
+            elif t < total - DIP_SECONDS:
                 img = card
             else:
-                alpha = (t - (total - 0.5)) / 0.5
-                img = Image.blend(card, first_frame, alpha)
+                alpha = (t - (total - DIP_SECONDS)) / DIP_SECONDS
+                img = dip(card, first_frame, alpha)
             img.save(frames_dir / f"frame_{i:04d}.png")
 
         palette = frames_dir / "palette.png"

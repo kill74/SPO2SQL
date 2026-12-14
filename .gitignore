@@ -370,6 +370,7 @@ FodyWeavers.xsd
 !**/XmlConfig/UserConfig.sample.xml
 **/secrets.json
 *.env
+.demo-gif-*
 
 # GitHub Pages (Jekyll) build output
 _site/
