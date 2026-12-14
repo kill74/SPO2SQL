@@ -270,6 +270,10 @@ cancellation rolls back without advancing the checkpoint.
 - **Logs** — `Microsoft.Extensions.Logging`; JSON mode
   (`Application:JsonConsoleLogging`) for shippers. Secrets are masked
   (connection strings show server/database only).
+- **Terminal progress** — on an interactive terminal (not when output is
+  redirected or JSON logging is on) the sync shows a spinner +
+  `Syncing {list}… Progress [████] %` line, cleared before the summary.
+  Scheduled/journal runs are unaffected.
 - **Metrics** — OpenTelemetry meter `SPO2SQL`: `spo2sql.lists.synced/failed`,
   `spo2sql.items.*`, `spo2sql.sync.duration`, and the
   `spo2sql.checkpoint.age` gauge (the primary freshness signal).

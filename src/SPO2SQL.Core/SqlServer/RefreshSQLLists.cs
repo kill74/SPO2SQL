@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using SPO2SQL.Configuration;
 using SPO2SQL.Logging;
@@ -26,6 +27,7 @@ internal sealed class RefreshSQLLists
         SyncSettings settings,
         bool daily,
         string? listFilter = null,
+        IProgress<SyncProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(settings);
@@ -59,6 +61,14 @@ internal sealed class RefreshSQLLists
 
             int failedLists = 0;
             int lockHeldLists = 0;
+            int finishedLists = 0;
+            var activeListNames = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+
+            void ReportProgress() =>
+                progress?.Report(new SyncProgress(
+                    Volatile.Read(ref finishedLists),
+                    activeLists.Length,
+                    activeListNames.Keys.FirstOrDefault()));
 
             await Parallel.ForEachAsync(
                 activeLists,
@@ -72,6 +82,8 @@ internal sealed class RefreshSQLLists
                     var listName = kvp.Key;
                     string ctxURL = kvp.Value.SharepointList;
                     Logger.Log(1, $"SPOtoSQLUpdate: Processing list: {listName} with URL: {ctxURL}");
+                    activeListNames.TryAdd(listName, 0);
+                    ReportProgress();
 
                     try
                     {
@@ -95,6 +107,12 @@ internal sealed class RefreshSQLLists
                     {
                         Interlocked.Increment(ref failedLists);
                         Logger.LogError($"SPOtoSQLUpdate: Exception while updating list '{listName}'.", ex);
+                    }
+                    finally
+                    {
+                        activeListNames.TryRemove(listName, out _);
+                        Interlocked.Increment(ref finishedLists);
+                        ReportProgress();
                     }
                 }).ConfigureAwait(false);
 

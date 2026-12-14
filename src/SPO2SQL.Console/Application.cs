@@ -177,11 +177,26 @@ public sealed class Application : BackgroundService
                 return;
             }
 
-            await RefreshSQLLists.SPOtoSQLUpdateAsync(
-                settings: settings,
-                daily: _appOptions.DailyMode,
-                listFilter: _appOptions.ListFilter,
-                cancellationToken: stoppingToken).ConfigureAwait(false);
+            // Interactive progress only: redirected output (schedulers,
+            // journals, pipes) and JSON logging get the plain log stream.
+            TerminalProgress? terminalProgress =
+                !_appOptions.JsonConsoleLogging && !Console.IsOutputRedirected
+                    ? new TerminalProgress()
+                    : null;
+            try
+            {
+                await RefreshSQLLists.SPOtoSQLUpdateAsync(
+                    settings: settings,
+                    daily: _appOptions.DailyMode,
+                    listFilter: _appOptions.ListFilter,
+                    progress: terminalProgress,
+                    cancellationToken: stoppingToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                terminalProgress?.Complete();
+                terminalProgress?.Dispose();
+            }
 
             _completed = true;
             _logger.LogInformation("SharePoint to SQL synchronization completed successfully");
